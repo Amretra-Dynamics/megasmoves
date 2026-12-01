@@ -8,6 +8,8 @@
 
 MegasMoves (also called Megas Moves) is an open-source **SI agent platform** and **developer automation runtime** that connects compatible agents to local tools, trusted workspaces, browser tabs and device-specific operations using the **Model Context Protocol (MCP)**. It is designed around observable execution, explicit permissions and human-visible work. The public builds and integrations are an evolving engineering preview.
 
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/abhinavmusrif)
+
 **[Website](https://megasmoves.io/)** · **[Installation & downloads](https://megasmoves.io/download/)** · **[Getting started](https://megasmoves.io/docs/getting-started/)** · **[MCP / CLI documentation](https://megasmoves.io/docs/cli-reference/)** · **[Security policy](SECURITY.md)** · **[Local Sign in with ChatGPT](docs/sign-in-with-chatgpt-local.md)**
 
 
@@ -68,6 +70,18 @@ Website updates are built locally and published using the
 MegasMoves uses typed capability contracts, local permissions and bounded operations to give agents access to software tools and devices. The system includes source-level separation between operation requests, transport, runtime state, native device bridges, and the services that execute them.
 
 The codebase is organized under `worker/` for Megas runtime and native desktop components, with additional product surfaces maintained as part of the overall system architecture.
+
+## Support MegasMoves
+
+Help build a more reliable, user-controlled foundation for AI agents across devices. Sponsorship helps sustain the open-source runtime and its development, including:
+
+- Native integrations and compatibility across Windows, Linux, macOS and Android.
+- Real-device testing, regression tests, and release reliability.
+- Security reviews, permission boundaries, documentation and contributor tooling.
+
+[**♡ Become a sponsor**](https://github.com/sponsors/abhinavmusrif) · [Report an issue or contribute](https://github.com/Amretra-Dynamics/megasmoves/issues)
+
+One-time and monthly contributions are welcome. Sponsorship is voluntary support for the maintainer's open-source work, not a purchase of a commercial plan or a guarantee of features or support. If financial support isn't an option, feedback, bug reports and contributions are equally welcome.
 
 ## Project
 
