@@ -2,30 +2,64 @@
   <img src="worker/windows/MegasMoves.WinUI/Assets/app.png" alt="MegasMoves logo" width="128" height="128">
 </p>
 
-# MegasMoves | Open-Source SI Agent & Multi-Device Automation
+<h1 align="center">Megas Moves | MegasMoves</h1>
 
-**Your always-on SI agent for all your devices.**
+<p align="center"><strong>Connect AI agents to the devices and tools you already own.</strong><br>
+Open-source AI agent runtime · MCP · Cross-device automation · User-controlled execution</p>
 
-MegasMoves (also called Megas Moves) is an open-source **SI agent platform** and **developer automation runtime** that connects compatible agents to local tools, trusted workspaces, browser tabs and device-specific operations using the **Model Context Protocol (MCP)**. It is designed around observable execution, explicit permissions and human-visible work. The public builds and integrations are an evolving engineering preview.
+<p align="center">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/Amretra-Dynamics/megasmoves"></a>
+  <a href="https://github.com/Amretra-Dynamics/megasmoves/releases"><img alt="GitHub release" src="https://img.shields.io/github/v/release/Amretra-Dynamics/megasmoves?include_prereleases"></a>
+  <a href="https://github.com/Amretra-Dynamics/megasmoves/discussions"><img alt="Community discussions" src="https://img.shields.io/badge/Community-Discussions-2ea44f"></a>
+  <a href="https://github.com/sponsors/abhinavmusrif"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white"></a>
+</p>
 
-[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/abhinavmusrif)
+<p align="center">
+  <a href="https://megasmoves.io/">Website</a> ·
+  <a href="https://megasmoves.io/download/">Downloads</a> ·
+  <a href="https://megasmoves.io/docs/getting-started/">Quick start</a> ·
+  <a href="https://megasmoves.io/docs/cli-reference/">MCP / CLI</a> ·
+  <a href="https://github.com/Amretra-Dynamics/megasmoves/discussions">Community</a>
+</p>
 
-**[Website](https://megasmoves.io/)** · **[Installation & downloads](https://megasmoves.io/download/)** · **[Getting started](https://megasmoves.io/docs/getting-started/)** · **[MCP / CLI documentation](https://megasmoves.io/docs/cli-reference/)** · **[Security policy](SECURITY.md)** · **[Local Sign in with ChatGPT](docs/sign-in-with-chatgpt-local.md)**
+MegasMoves (also called **Megas Moves**) is an open-source **AI agent infrastructure** and developer automation runtime from Amretra Dynamics. Its SI agent platform connects compatible agents to local tools, trusted workspaces, browsers and devices through the **Model Context Protocol (MCP)**, with explicit permissions and observable execution.
 
+Instead of treating a user's computer as an unrestricted execution environment, MegasMoves provides scoped capabilities and local operator controls.
 
-**MegasMoves** by **Amretra Dynamics** is a multi-device software automation platform built around native applications, a local execution runtime, the Model Context Protocol (MCP), and explicit device and workspace permissions.
+> **Project status:** Active engineering preview. Supported capabilities, installation requirements and release readiness differ by platform. Check the documentation and release notes before relying on an integration.
 
-**Community:** [Join MegasMoves on Telegram](https://t.me/megasmovesSI) · [Follow on X](https://x.com/MegasMoves) · [Website](https://megasmoves.io/)
+## What can you do with Megas Moves?
 
-## What you can explore
+| Use case | How MegasMoves helps |
+| --- | --- |
+| AI-assisted development | Inspect approved workspaces, processes, logs and local development services. |
+| Browser automation | Operate explicitly enabled Chrome tabs or dedicated browser sessions through controlled interfaces. |
+| Cross-device workflows | Connect supported native device operators to compatible agents. |
+| MCP integrations | Expose typed capabilities for local tools, terminals and application workflows. |
+| Work continuity | Organize actions, tasks, scoped file references and handoffs. |
 
-- **Local tools and runtimes:** inspect developer workspaces, processes, service readiness and logs through typed interfaces.
-- **MCP integrations:** give compatible agent clients explicitly scoped operator capabilities, not unrestricted machine access.
-- **Browser automation:** interact with approved Chrome tabs via an opt-in extension, with operation boundaries and observable outcomes.
-- **Cross-platform engineering:** Windows native operator, Android client and platform-specific macOS/Linux components.
-- **Work continuity:** organize actions, file references, tasks and handoffs through the same operator.
+## How it works
 
-The release status and supported functions vary by operating system. Check [Downloads](https://megasmoves.io/download/) and [documentation](https://megasmoves.io/docs/) before depending on a capability.
+```mermaid
+flowchart LR
+    A["Compatible AI agent / MCP client"] --> B["MegasMCP"]
+    B --> C["Local runtime and permission checks"]
+    C --> D["Native device operators"]
+    C --> E["Browser connector"]
+    C --> F["Local tools and workspaces"]
+    D --> G["Windows / Linux / macOS / Android"]
+```
+
+Conceptual architecture; platform capabilities and transport options vary. The runtime is designed around bounded, observable operations and user-authorized device access.
+
+## Start exploring
+
+1. Choose a supported build from [Downloads](https://megasmoves.io/download/).
+2. Follow the [getting started guide](https://megasmoves.io/docs/getting-started/) for your device.
+3. Explore the [MCP and CLI documentation](https://megasmoves.io/docs/cli-reference/) or [local Sign in with ChatGPT guide](docs/sign-in-with-chatgpt-local.md).
+4. Share feedback in [GitHub Discussions](https://github.com/Amretra-Dynamics/megasmoves/discussions) or report reproducible issues.
+
+**Connect with the community:** [Telegram](https://t.me/megasmovesSI) · [X](https://x.com/MegasMoves) · [Contributing guide](CONTRIBUTING.md) · [Security policy](SECURITY.md).
 
 ## Architecture
 
@@ -82,6 +116,10 @@ Help build a more reliable, user-controlled foundation for AI agents across devi
 [**♡ Become a sponsor**](https://github.com/sponsors/abhinavmusrif) · [Report an issue or contribute](https://github.com/Amretra-Dynamics/megasmoves/issues)
 
 One-time and monthly contributions are welcome. Sponsorship is voluntary support for the maintainer's open-source work, not a purchase of a commercial plan or a guarantee of features or support. If financial support isn't an option, feedback, bug reports and contributions are equally welcome.
+
+## Get involved
+
+Try the preview, share your experience, report reproducible bugs, or contribute improvements through the [contributing guide](CONTRIBUTING.md). For sensitive security findings, follow the [security policy](SECURITY.md). If this project is useful to you, a GitHub star helps other developers discover it.
 
 ## Project
 
