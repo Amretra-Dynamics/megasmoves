@@ -4,9 +4,9 @@ import Header from "@/components/Header";
 import Footer from "@/components/Footer";
 
 export const metadata: Metadata = {
-  title: "Founder, Leadership & Team | MegasMoves",
+  title: "Engineering Team | MegasMoves",
   description:
-    "Public founder and leadership information for Amretra Dynamics, the Hyderabad-based company developing MegasMoves.",
+    "Meet Musrif Abhinav and explore his work on the MegasMoves runtime, developer tools and device integrations.",
   alternates: { canonical: "/team/" },
 };
 
@@ -15,13 +15,13 @@ const organization = {
   "@type": "Organization",
   name: "Amretra Dynamics",
   url: "https://amretra.com/",
-  founder: {
+  member: {
     "@type": "Person",
     name: "Musrif Abhinav",
-    jobTitle: "Founder and Software Engineer",
+    jobTitle: "Independent software engineer",
     url: "https://abhinavmusrif.me/",
     sameAs: [
-      "https://www.linkedin.com/in/musrifabhinav",
+      "https://www.linkedin.com/in/abhinavmusrif",
       "https://github.com/abhinavmusrif",
     ],
   },
@@ -38,54 +38,38 @@ export default function TeamPage() {
       <main className="mx-auto max-w-6xl px-6 py-16 md:py-24">
         <p className="eyebrow">AMRETRA DYNAMICS / PEOPLE</p>
         <h1 className="mt-5 max-w-5xl text-5xl font-extrabold tracking-[-0.06em] md:text-7xl">
-          Founder, leadership <span className="text-[var(--accent)]">and team.</span>
+          Engineering <span className="text-[var(--accent)]">team.</span>
         </h1>
         <p className="mt-6 max-w-3xl text-lg leading-8 text-[var(--text-soft)]">
-          MegasMoves is developed by Amretra Dynamics, a founder-led software
-          product company based in Hyderabad, India. This page identifies the
-          people publicly responsible for the company and product.
+          Amretra Dynamics develops MegasMoves in Hyderabad, India. The project connects AI agents to local tools and devices.
         </p>
 
         <section
-          aria-labelledby="founder-name"
+          aria-labelledby="engineer-name"
           className="mt-14 rounded-xl border border-[var(--line-strong)] bg-[var(--surface-1)] p-7 md:p-10"
         >
-          <p className="eyebrow">Founder and public leadership</p>
-          <h2 id="founder-name" className="mt-4 text-3xl font-extrabold tracking-tight">
+          <p className="eyebrow">Product engineering</p>
+          <h2 id="engineer-name" className="mt-4 text-3xl font-extrabold tracking-tight">
             Musrif Abhinav
           </h2>
           <p className="mt-2 font-semibold text-[var(--accent)]">
-            Founder and Software Engineer, Amretra Dynamics
+            Independent software engineer
           </p>
           <p className="mt-6 max-w-3xl leading-8 text-[var(--text-soft)]">
-            Musrif Abhinav founded Amretra Dynamics and works on backend
-            systems, developer tools and connected-device engineering. His
-            publicly documented work includes the MegasMoves SI-agent platform,
-            Python and TypeScript services, Linux systems, and Android integrations.
-            He leads the company&apos;s founder-led product engineering.
+            Musrif Abhinav works on backend systems and developer tools. On MegasMoves,
+            he connects Python and TypeScript services to Linux systems and Android devices.
           </p>
           <div className="mt-8 flex flex-wrap gap-x-7 gap-y-4 text-sm font-semibold">
             <a href="https://abhinavmusrif.me/" className="text-[var(--accent)] underline underline-offset-4">
-              Founder&apos;s engineering portfolio
+              Engineering portfolio
             </a>
-            <a href="https://www.linkedin.com/in/musrifabhinav" className="text-[var(--accent)] underline underline-offset-4">
-              Founder&apos;s LinkedIn profile
+            <a href="https://www.linkedin.com/in/abhinavmusrif" className="text-[var(--accent)] underline underline-offset-4">
+              LinkedIn profile
             </a>
             <a href="https://github.com/abhinavmusrif" className="text-[var(--accent)] underline underline-offset-4">
-              Founder&apos;s GitHub
+              GitHub profile
             </a>
           </div>
-        </section>
-
-        <section aria-labelledby="staff-heading" className="mt-12 max-w-3xl">
-          <h2 id="staff-heading" className="text-2xl font-bold">Leadership and key staff</h2>
-          <p className="mt-4 leading-8 text-[var(--text-soft)]">
-            Amretra Dynamics is currently presented publicly as a founder-led
-            company. Musrif Abhinav is its named founder and publicly identified
-            engineering lead. No additional leadership or key staff are publicly
-            announced here. This page will be updated if new appointments are
-            publicly confirmed.
-          </p>
         </section>
 
         <section aria-labelledby="about-heading" className="mt-12 max-w-3xl border-t border-[var(--line)] pt-10">
