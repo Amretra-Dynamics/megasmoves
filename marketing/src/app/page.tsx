@@ -280,7 +280,7 @@ export default function Home() {
           <p className="eyebrow">Product engineering</p>
           <h2 id="engineering-heading" className="mt-3 text-2xl font-extrabold text-[var(--text)] md:text-3xl">Built by Amretra Dynamics</h2>
           <p className="mt-4 max-w-2xl text-base leading-7 text-[var(--muted)]">Amretra Dynamics develops MegasMoves in Hyderabad, India. Musrif Abhinav works on its device integrations and AI agent tools.</p>
-          <Link href="/team/" className="mt-5 inline-block text-sm font-semibold text-[var(--accent)] underline underline-offset-4">Meet the engineering team</Link>
+          <Link href="/company/" className="mt-5 inline-block text-sm font-semibold text-[var(--accent)] underline underline-offset-4">Meet the engineering team</Link>
         </section>
       </main>
       <Footer />

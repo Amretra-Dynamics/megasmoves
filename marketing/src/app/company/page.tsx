@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   title: "Engineering Team | MegasMoves",
   description:
     "Meet Musrif Abhinav and explore his work on the MegasMoves runtime, developer tools and device integrations.",
-  alternates: { canonical: "/team/" },
+  alternates: { canonical: "https://megasmoves.io/company" },
 };
 
 const organization = {

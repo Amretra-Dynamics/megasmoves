@@ -7,8 +7,7 @@ const origin = "https://megasmoves.io";
 const publicRoutes = [
   "/",
   "/download/",
-  "/wow/",
-  "/team/",
+  "/company",
   "/pricing/",
   "/docs/",
   "/docs/getting-started/",
@@ -24,8 +23,6 @@ const publicRoutes = [
   "/legal/delivery/",
   "/legal/offer-terms/",
   "/legal/refunds/",
-  "/legal/service-privacy/",
-  "/legal/subscription-terms/",
   "/privacy/",
   "/terms/",
 ] as const;
