@@ -1,0 +1,300 @@
+# Copyright 2026 Amretra Dynamics
+# SPDX-License-Identifier: Apache-2.0
+"""Unified tool suite exposing task container, MCP, MatterPkg, planning, context, and verification."""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from typing import Any
+
+from matterpkg.resolver.resolver import EngineeringResolver
+from megas.adapters.base import EnvironmentAdapter
+from megas.adapters.ple.mcp import MCPError, StreamableMCPClient
+from megas.adapters.ple.protocol import PLEProtocolError, positive_int
+from megas.context.extractors import extract_text_from_bytes
+from megas.context.fabric import EngineeringContextStore
+from megas.context.policy import frame_untrusted_evidence, redact_secrets, validate_command_safety
+from megas.planning.task_graph import EngineeringTaskGraph, EngineeringTaskNode
+from megas.vendor.mcp_validation import validate_tool_arguments
+from megas.verification.engine import VerificationReport, verify_artifact_bytes
+
+MAX_TOOL_RESULT_CHARS = 30_000
+DIRECT_MCP_CHARS = 40_000
+MAX_TOTAL_TOOLS = 128
+
+
+def clip_text(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    return f"{text[:head]}\n[... {len(text) - limit} chars cut ...]\n{text[-(limit - head):]}"
+
+
+def _tool_def(name: str, description: str, required: list[str], **props: Any) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": props, "required": required},
+        },
+    }
+
+
+def core_tool_defs() -> list[dict[str, Any]]:
+    return [
+        _tool_def("bash", "Run a bash command inside the task container (no internet access). Files persist; cd/env do not.", ["command"],
+                  command={"type": "string"}, timeout_sec={"type": "integer"}),
+        _tool_def("read_file", "Read a project file (text, JSON, CSV, PDF, DOCX incl. tables, XLSX formulas/values) wrapped as untrusted evidence.", ["path"],
+                  path={"type": "string"}),
+        _tool_def("list_files", "List workspace files (populating the engineering workspace inventory).", [],
+                  directory={"type": "string"}, max_entries={"type": "integer"}),
+        _tool_def("search_files", "Search indexed/text files inside the workspace for a keyword or standard.", ["query"],
+                  query={"type": "string"}, directory={"type": "string"}),
+        _tool_def("write_file", "Create or overwrite a file in the task container; parent dirs are created automatically.", ["path", "content"],
+                  path={"type": "string"}, content={"type": "string"}, append={"type": "boolean"}),
+        _tool_def("edit_file", "Replace exact text in a file inside the task container.", ["path", "old_text", "new_text"],
+                  path={"type": "string"}, old_text={"type": "string"}, new_text={"type": "string"}, replace_all={"type": "boolean"}),
+        _tool_def("matterpkg_list", "List offline bundled MatterPkg engineering capability packages and operations.", []),
+        _tool_def("matterpkg_resolve", "Deterministically resolve MatterPkg packages and produce a SHA-256 lock.", ["packages"],
+                  packages={"type": "array", "items": {"type": "string"}}),
+        _tool_def("matterpkg_run", "Execute a typed deterministic MatterPkg engineering operation locally.", ["package", "operation", "payload"],
+                  package={"type": "string"}, operation={"type": "string"}, payload={"type": "object"}),
+        _tool_def("context_record", "Record a sourced engineering fact (confirmed/assumed/reference/unknown) in structured indexes.", ["category", "data", "source_ref", "status"],
+                  category={"type": "string"}, data={"type": "object"}, source_ref={"type": "string"}, status={"type": "string"}),
+        _tool_def("context_query", "Retrieve relevant indexed project excerpts within a character budget.", ["query"],
+                  query={"type": "string"}, max_items={"type": "integer"}),
+        _tool_def("plan_update", "Add/update a node or record evidence status in the engineering task graph.", ["action", "node_id"],
+                  action={"type": "string", "enum": ["add", "status", "snapshot"]}, node_id={"type": "string"},
+                  objective={"type": "string"}, discipline={"type": "string"}, dependencies={"type": "array", "items": {"type": "string"}},
+                  status={"type": "string"}, evidence_ref={"type": "string"}, failure_note={"type": "string"}),
+        _tool_def("verify_artifact", "Independently read and validate a generated deliverable file in the task container.", ["path"],
+                  path={"type": "string"}, required_sections={"type": "array", "items": {"type": "string"}}),
+    ]
+
+
+READ_ONLY_TOOL_NAMES = frozenset({"bash", "read_file", "list_files", "search_files", "matterpkg_list", "matterpkg_resolve", "matterpkg_run", "context_query", "verify_artifact"})
+
+
+class ToolRegistry:
+    """Executes all built-in, MatterPkg, context, planning, verification, and MCP tools."""
+
+    def __init__(
+        self,
+        adapter: EnvironmentAdapter,
+        resolver: EngineeringResolver,
+        context: EngineeringContextStore,
+        plan: EngineeringTaskGraph,
+        verifier: VerificationReport,
+        *,
+        finish_margin_sec: float = 180.0,
+    ):
+        self.adapter = adapter
+        self.resolver = resolver
+        self.context = context
+        self.plan = plan
+        self.verifier = verifier
+        self.finish_margin_sec = finish_margin_sec
+        self.mcp_tools: dict[str, tuple[StreamableMCPClient, dict[str, Any]]] = {}
+        self.tool_defs = core_tool_defs()
+        self.files_written: list[str] = []
+
+    def _container_path(self, path: str) -> str:
+        return path if path.startswith("/") else posixpath.join(self.adapter.workdir, path)
+
+    async def discover_mcp(self) -> str:
+        for spec in self.adapter.mcp_servers:
+            client = StreamableMCPClient(self.adapter, spec)
+            try:
+                await client.initialize()
+                tools = await client.list_tools()
+            except (PLEProtocolError, MCPError, RuntimeError, ValueError) as exc:
+                await self.adapter.log(f"MCP server {client.name} unavailable: {exc}")
+                continue
+            for t in tools:
+                raw_name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{client.name}__{t['name']}")
+                name = raw_name[:64]
+                n = 1
+                while name in self.mcp_tools:
+                    n += 1
+                    name = f"{raw_name[:63 - len(str(n))]}_{n}"
+                self.mcp_tools[name] = (client, t)
+            await self.adapter.log(f"MCP server {client.name}: discovered {len(tools)} tools")
+        if not self.mcp_tools:
+            return ""
+        funcs = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": (t.get("description") or t["name"])[:1024],
+                    "parameters": {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"} or {"type": "object", "properties": {}},
+                },
+            }
+            for name, (_, t) in self.mcp_tools.items()
+        ]
+        if len(json.dumps(funcs)) <= DIRECT_MCP_CHARS and len(self.tool_defs) + len(funcs) <= MAX_TOTAL_TOOLS:
+            self.tool_defs.extend(funcs)
+            return "\nTask MCP tools are directly available as <server>__<tool>."
+        self.tool_defs.extend([
+            _tool_def("mcp_find", "Search task MCP tools by keyword.", ["query"], query={"type": "string"}),
+            _tool_def("mcp_call", "Call a task MCP tool discovered via mcp_find.", ["tool", "arguments"],
+                      tool={"type": "string"}, arguments={"type": "object"}),
+        ])
+        by_srv: dict[str, list[str]] = {}
+        for name, (client, _) in self.mcp_tools.items():
+            by_srv.setdefault(client.name, []).append(name)
+        catalog = "\n".join(f"- {s}: {', '.join(ns)}" for s, ns in by_srv.items())
+        return f"\nTask MCP servers available (use mcp_find then mcp_call):\n{catalog}"
+
+    def defs_for_role(self, *, read_only: bool = False) -> list[dict[str, Any]]:
+        if not read_only:
+            return list(self.tool_defs)
+        out = [t for t in self.tool_defs if t["function"]["name"] in READ_ONLY_TOOL_NAMES or t["function"]["name"] in ("mcp_find",)]
+        return out
+
+    async def execute(self, name: str, args: dict[str, Any]) -> str:
+        await self.adapter.log(redact_secrets(f"tool:{name} {json.dumps(args)[:300]}"))
+        try:
+            if name == "mcp_find":
+                return self._mcp_find(str(args.get("query", "")))
+            if name == "mcp_call":
+                target = str(args.get("tool", ""))
+                inner = args.get("arguments") or {}
+                if isinstance(inner, str):
+                    inner = json.loads(inner)
+                if target not in self.mcp_tools:
+                    return f"error: unknown MCP tool {target!r}; use mcp_find"
+                client, t = self.mcp_tools[target]
+                validate_tool_arguments(t["name"], t.get("inputSchema") or {"type": "object"}, inner)
+                return clip_text(redact_secrets(await client.call_tool_text(t["name"], inner)))
+            if name in self.mcp_tools:
+                client, t = self.mcp_tools[name]
+                validate_tool_arguments(t["name"], t.get("inputSchema") or {"type": "object"}, args)
+                return clip_text(redact_secrets(await client.call_tool_text(t["name"], args)))
+
+            if name == "bash":
+                cmd = str(args.get("command", ""))
+                safe, reason = validate_command_safety(cmd)
+                if not safe:
+                    return f"error: {reason}"
+                left = self.adapter.time_left()
+                cap = 600 if left is None else max(1, min(600, int(left - self.finish_margin_sec)))
+                timeout = positive_int(args.get("timeout_sec", 120), 120, cap)
+                res = await self.adapter.exec(cmd, timeout_sec=timeout)
+                note = " (timed out)" if res.timed_out else ""
+                return clip_text(redact_secrets(f"exit code {res.exit_code}{note}\n{res.output or '(no output)'}"))
+            if name == "list_files":
+                target = self._container_path(str(args.get("directory") or "."))
+                limit = positive_int(args.get("max_entries", 200), 200, 1000)
+                import shlex
+                cmd = f"find {shlex.quote(target)} -maxdepth 5 -type f -not -path '*/.git/*' -printf '%s\\t%p\\n' 2>/dev/null | head -n {limit}"
+                res = await self.adapter.exec(cmd, timeout_sec=30)
+                entries = []
+                for line in res.output.splitlines():
+                    parts = line.split("\t", 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        self.context.register_file(parts[1], size_bytes=int(parts[0]))
+                        entries.append({"path": parts[1], "size_bytes": int(parts[0]), "type": self.context.inventory[parts[1]].file_type})
+                return clip_text(json.dumps({"directory": target, "count": len(entries), "files": entries}, indent=2))
+            if name == "search_files":
+                import shlex
+                target = self._container_path(str(args.get("directory") or "."))
+                query = str(args["query"])
+                cmd = f"grep -rniI --max-count=5 -F -- {shlex.quote(query)} {shlex.quote(target)} 2>/dev/null | head -n 100"
+                res = await self.adapter.exec(cmd, timeout_sec=30)
+                return clip_text(redact_secrets(res.output or "(no matches)"))
+            if name == "read_file":
+                cpath = self._container_path(str(args["path"]))
+                data = await self.adapter.read_file(cpath)
+                text, kind = extract_text_from_bytes(cpath, data)
+                self.context.ingest_document(cpath, text, trust="untrusted_project_file")
+                header = f"[extracted={kind}, bytes={len(data)}]\n"
+                return clip_text(header + frame_untrusted_evidence(cpath, text))
+            if name == "write_file":
+                cpath = self._container_path(str(args["path"]))
+                size = await self.adapter.write_file(cpath, str(args["content"]), append=bool(args.get("append", False)))
+                if cpath not in self.files_written:
+                    self.files_written.append(cpath)
+                return f"wrote {size} bytes to {cpath}"
+            if name == "edit_file":
+                cpath = self._container_path(str(args["path"]))
+                old = str(args["old_text"])
+                new = str(args["new_text"])
+                text = (await self.adapter.read_file(cpath)).decode("utf-8")
+                count = text.count(old) if old else 0
+                if count == 0:
+                    return f"error: old_text not found in {cpath}"
+                if count > 1 and not args.get("replace_all"):
+                    return f"error: old_text occurs {count} times in {cpath}; add context or set replace_all=true"
+                await self.adapter.write_file(cpath, text.replace(old, new, -1 if args.get("replace_all") else 1))
+                if cpath not in self.files_written:
+                    self.files_written.append(cpath)
+                return f"replaced {count if args.get('replace_all') else 1} occurrence(s) in {cpath}"
+            if name == "matterpkg_list":
+                summary = [
+                    {"id": p["id"], "version": p["version"], "discipline": p["discipline"], "operations": [o["name"] for o in p["operations"]]}
+                    for p in self.resolver.list_packages()
+                ]
+                return clip_text(json.dumps(summary, indent=2))
+            if name == "matterpkg_resolve":
+                return clip_text(json.dumps(self.resolver.resolve(args["packages"]), indent=2))
+            if name == "matterpkg_run":
+                return clip_text(json.dumps(self.resolver.invoke(args["package"], args["operation"], args["payload"]), indent=2))
+            if name == "context_record":
+                entry = self.context.record_item(args["category"], args["data"], source_ref=args["source_ref"], status=args["status"])
+                return json.dumps(entry, indent=2)
+            if name == "context_query":
+                return clip_text(json.dumps(self.context.query(args["query"], max_items=int(args.get("max_items", 8))), indent=2))
+            if name == "plan_update":
+                return self._plan_update(args)
+            if name == "verify_artifact":
+                cpath = self._container_path(str(args["path"]))
+                raw = await self.adapter.read_file(cpath)
+                checks = verify_artifact_bytes(cpath, raw, required_sections=args.get("required_sections") or ())
+                self.verifier.extend(checks)
+                return json.dumps([c.to_dict() for c in checks], indent=2)
+            return f"error: unknown tool {name!r}"
+        except (PLEProtocolError, MCPError, KeyError, TypeError, ValueError, FileNotFoundError, PermissionError) as exc:
+            return f"error: {type(exc).__name__}: {exc}"
+
+    def _plan_update(self, args: dict[str, Any]) -> str:
+        action = args.get("action")
+        if action == "snapshot":
+            return json.dumps(self.plan.snapshot(), indent=2)
+        if action == "add":
+            node = EngineeringTaskNode(
+                id=args["node_id"],
+                objective=args["objective"],
+                discipline=args.get("discipline", "common"),
+                dependencies=list(args.get("dependencies") or []),
+            )
+            self.plan.add_node(node)
+            return json.dumps(node.to_dict(), indent=2)
+        if action == "status":
+            self.plan.mark_status(
+                args["node_id"],
+                args["status"],
+                evidence_ref=args.get("evidence_ref"),
+                failure_note=args.get("failure_note"),
+            )
+            return json.dumps(self.plan.nodes[args["node_id"]].to_dict(), indent=2)
+        return f"error: unknown plan_update action {action!r}"
+
+    def _mcp_find(self, query: str) -> str:
+        words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+        def score(item: tuple[str, tuple[StreamableMCPClient, dict[str, Any]]]) -> int:
+            name, (_, t) = item
+            hay = f"{name} {t.get('description') or ''}".lower()
+            return (query == name) * 100 + sum(w in name.lower() for w in words) * 3 + sum(w in hay for w in words)
+
+        best = [item for item in sorted(self.mcp_tools.items(), key=score, reverse=True)[:8] if score(item) > 0]
+        if not best:
+            return f"no MCP tool matches {query!r}"
+        return clip_text("\n\n".join(
+            f"{name}: {(t.get('description') or '')[:400]}\nparameters: {json.dumps(t.get('inputSchema') or {})}"
+            for name, (_, t) in best
+        ))

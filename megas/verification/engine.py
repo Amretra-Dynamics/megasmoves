@@ -1,0 +1,277 @@
+# Copyright 2026 Amretra Dynamics
+# SPDX-License-Identifier: Apache-2.0
+"""Multi-level independent engineering verification engine.
+
+Levels implemented:
+  1. Numerical verification (recomputation, NaN/Inf detection, tolerances, units)
+  2. Physical verification (conservation laws, geometry clashes, limits)
+  3. Requirements verification (explicit requirement -> evidence mapping)
+  4. Cross-discipline verification (conflicting measurements/revisions across docs)
+  5. Artifact verification (integrity, non-empty, JSON/CSV/YAML/XLSX/DOCX/PDF/IFC/DXF/PY/ZIP)
+
+Every check uses explicit status: `passed`, `failed`, `uncertain`, `not_applicable`.
+Unexecuted checks are NEVER marked `passed`.
+"""
+
+from __future__ import annotations
+
+import ast
+import csv
+import io
+import json
+import math
+from typing import Any, Sequence
+import zipfile
+
+import yaml
+
+from engineering.common.evidence import VerificationCheck, check_conservation, ple_score_preview
+from engineering.common.units import check_dimensional_match
+from matterpkg.packages.handlers import FORMULA_ERRORS, inspect_dxf_text, inspect_ifc_step
+
+
+def verify_numeric_value(
+    check_id: str,
+    computed: float,
+    expected: float,
+    *,
+    rel_tol: float = 1e-3,
+    abs_tol: float = 1e-6,
+    unit: str = "",
+    hard_constraint: bool = True,
+) -> VerificationCheck:
+    if not (math.isfinite(computed) and math.isfinite(expected)):
+        return VerificationCheck(check_id, "numerical", "failed", f"Non-finite value (computed={computed}, expected={expected})", hard_constraint, expected, computed, unit)
+    ok = math.isclose(computed, expected, rel_tol=rel_tol, abs_tol=abs_tol)
+    return VerificationCheck(
+        check_id=check_id,
+        category="numerical",
+        status="passed" if ok else "failed",
+        summary=(
+            f"Recomputed {computed:.6g} {unit} matches {expected:.6g} {unit}"
+            if ok
+            else f"Mismatch: recomputed {computed:.6g} {unit} vs {expected:.6g} {unit} (diff={computed - expected:.6g})"
+        ),
+        hard_constraint=hard_constraint,
+        expected=expected,
+        actual=computed,
+        unit=unit,
+    )
+
+
+def verify_unit_consistency(check_id: str, unit_a: str, unit_b: str, *, hard_constraint: bool = True) -> VerificationCheck:
+    res = check_dimensional_match(unit_a, unit_b)
+    return VerificationCheck(
+        check_id=check_id,
+        category="numerical",
+        status="passed" if res["compatible"] else "failed",
+        summary=str(res["reason"]),
+        hard_constraint=hard_constraint,
+        expected=unit_a,
+        actual=unit_b,
+    )
+
+
+def verify_requirements_coverage(
+    requirements: Sequence[dict[str, Any]],
+) -> list[VerificationCheck]:
+    """Verify every explicit requirement maps to concrete evidence."""
+    checks: list[VerificationCheck] = []
+    for req in requirements:
+        rid = str(req.get("id", "req"))
+        desc = str(req.get("description", ""))
+        refs = tuple(str(r) for r in (req.get("evidence_refs") or []) if str(r).strip())
+        if req.get("not_applicable"):
+            checks.append(VerificationCheck(f"req:{rid}", "requirements", "not_applicable", desc or "Marked N/A", False))
+        elif req.get("executed") is False:
+            checks.append(VerificationCheck(f"req:{rid}", "requirements", "uncertain", f"Unexecuted requirement: {desc}", bool(req.get("hard", True))))
+        elif not refs:
+            checks.append(VerificationCheck(f"req:{rid}", "requirements", "failed", f"Missing evidence reference for: {desc}", bool(req.get("hard", True))))
+        else:
+            checks.append(VerificationCheck(f"req:{rid}", "requirements", "passed", f"Covered with evidence: {desc}", bool(req.get("hard", True)), evidence_refs=refs))
+    return checks
+
+
+def verify_cross_discipline_consistency(conflicts: Sequence[dict[str, Any]]) -> VerificationCheck:
+    if not conflicts:
+        return VerificationCheck(
+            check_id="cross_discipline:conflicts",
+            category="cross_discipline",
+            status="passed",
+            summary="No conflicting measurements, equipment ratings, or constraints detected across indexed sources.",
+            hard_constraint=True,
+        )
+    summary_items = [f"{c.get('category')}:{c.get('key')}" for c in conflicts[:8]]
+    return VerificationCheck(
+        check_id="cross_discipline:conflicts",
+        category="cross_discipline",
+        status="failed",
+        summary=f"Detected {len(conflicts)} cross-document conflict(s): {', '.join(summary_items)}",
+        hard_constraint=True,
+        actual=len(conflicts),
+        expected=0,
+    )
+
+
+def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[str] = ()) -> list[VerificationCheck]:
+    """Inspect deliverable bytes according to format and verify structural/formula integrity."""
+    checks: list[VerificationCheck] = []
+    if len(raw) == 0:
+        return [VerificationCheck(f"artifact:{path}:nonempty", "artifact", "failed", f"File {path} is empty (0 bytes)", True)]
+    checks.append(VerificationCheck(f"artifact:{path}:nonempty", "artifact", "passed", f"File {path} has {len(raw)} bytes", True, "> 0", len(raw), "bytes"))
+
+    lower = path.lower()
+    try:
+        if lower.endswith(".json"):
+            json.loads(raw.decode("utf-8"))
+            checks.append(VerificationCheck(f"artifact:{path}:parse", "artifact", "passed", "Valid UTF-8 JSON", True))
+        elif lower.endswith((".yaml", ".yml")):
+            yaml.safe_load(raw.decode("utf-8"))
+            checks.append(VerificationCheck(f"artifact:{path}:parse", "artifact", "passed", "Valid YAML", True))
+        elif lower.endswith(".py"):
+            ast.parse(raw.decode("utf-8"), filename=path)
+            checks.append(VerificationCheck(f"artifact:{path}:syntax", "artifact", "passed", "Valid Python AST syntax", True))
+        elif lower.endswith(".csv"):
+            text = raw.decode("utf-8")
+            rows = list(csv.reader(io.StringIO(text)))
+            errs = [tok for r in rows for cell in r for tok in FORMULA_ERRORS if tok in cell]
+            ok = bool(rows) and not errs
+            checks.append(
+                VerificationCheck(
+                    f"artifact:{path}:csv",
+                    "artifact",
+                    "passed" if ok else "failed",
+                    f"CSV parsed ({len(rows)} rows)" if ok else f"CSV error(s): {errs[:5] or ['empty']}",
+                    True,
+                )
+            )
+        elif lower.endswith(".xlsx"):
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
+            wb_val = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
+            errs = []
+            for sname in wb.sheetnames:
+                ws, wsv = wb[sname], wb_val[sname]
+                for row in ws.iter_rows():
+                    for cell in row:
+                        for v in (cell.value, wsv[cell.coordinate].value):
+                            if isinstance(v, str):
+                                for tok in FORMULA_ERRORS:
+                                    if tok in v:
+                                        errs.append(f"{sname}!{cell.coordinate}:{tok}")
+            ok = bool(wb.sheetnames) and not errs
+            checks.append(
+                VerificationCheck(
+                    f"artifact:{path}:xlsx",
+                    "artifact",
+                    "passed" if ok else "failed",
+                    f"XLSX valid ({len(wb.sheetnames)} sheet(s))" if ok else f"XLSX formula error(s): {errs[:5]}",
+                    True,
+                )
+            )
+        elif lower.endswith(".docx"):
+            import docx
+
+            doc = docx.Document(io.BytesIO(raw))
+            chunks = [p.text for p in doc.paragraphs]
+            for tbl in doc.tables:
+                for row in tbl.rows:
+                    chunks.append(" | ".join(cell.text for cell in row.cells))
+            text = "\n".join(chunks)
+            missing = [s for s in required_sections if s.lower() not in text.lower()]
+            ok = len(text.strip()) > 0 and not missing
+            checks.append(
+                VerificationCheck(
+                    f"artifact:{path}:docx",
+                    "artifact",
+                    "passed" if ok else "failed",
+                    f"DOCX readable ({len(doc.paragraphs)} paragraphs, {len(doc.tables)} tables)"
+                    if ok
+                    else f"DOCX missing content/sections: {missing or ['empty body']}",
+                    True,
+                )
+            )
+        elif lower.endswith(".pdf"):
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(raw))
+            n_pages = len(reader.pages)
+            pdf_text = "\n".join((pg.extract_text() or "") for pg in reader.pages)
+            missing = [s for s in required_sections if s.lower() not in pdf_text.lower()]
+            ok = n_pages > 0 and not missing
+            checks.append(
+                VerificationCheck(
+                    f"artifact:{path}:pdf",
+                    "artifact",
+                    "passed" if ok else "failed",
+                    f"PDF readable ({n_pages} page(s), {len(pdf_text.split())} extracted words)"
+                    if ok
+                    else f"PDF missing pages or required sections: {missing or ['0 pages']}",
+                    True,
+                )
+            )
+        elif lower.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+                bad = zf.testzip()
+                names = zf.namelist()
+            ok = bad is None and len(names) > 0
+            checks.append(VerificationCheck(f"artifact:{path}:zip", "artifact", "passed" if ok else "failed", f"ZIP integrity OK ({len(names)} file(s))" if ok else f"ZIP corrupt entry: {bad}", True))
+        elif lower.endswith(".ifc"):
+            res = inspect_ifc_step(raw.decode("utf-8", errors="replace"))
+            checks.append(VerificationCheck(f"artifact:{path}:ifc", "artifact", res["status"], f"IFC schema={res['schema']}, entities={res['entity_count']}, dup_guids={res['duplicate_guid_count']}", True))
+        elif lower.endswith(".dxf"):
+            res = inspect_dxf_text(raw.decode("utf-8", errors="replace"))
+            checks.append(VerificationCheck(f"artifact:{path}:dxf", "artifact", res["status"], f"DXF version={res['version']}, layers={len(res['layers'])}, entities={res['total_entities']}", True))
+        elif lower.endswith((".md", ".txt")):
+            text = raw.decode("utf-8")
+            missing = [s for s in required_sections if s.lower() not in text.lower()]
+            ok = bool(text.strip()) and not missing
+            checks.append(VerificationCheck(f"artifact:{path}:text", "artifact", "passed" if ok else "failed", f"Text deliverable valid ({len(text.split())} words)" if ok else f"Missing required section(s): {missing}", True))
+        else:
+            checks.append(VerificationCheck(f"artifact:{path}:format", "artifact", "uncertain", f"Binary/unspecialized extension {path}; size checked only, deep inspection not executed", False))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(VerificationCheck(f"artifact:{path}:parse", "artifact", "failed", f"Artifact parse failure ({type(exc).__name__}): {exc}", True))
+    return checks
+
+
+class VerificationReport:
+    """Aggregates deterministic and model-assisted checks without inflating unexecuted checks."""
+
+    def __init__(self, mission_id: str):
+        self.mission_id = mission_id
+        self.checks: list[VerificationCheck] = []
+        self.independent_review_verdict: str | None = None
+        self.independent_review_notes: str = ""
+
+    def add(self, check: VerificationCheck) -> None:
+        self.checks.append(check)
+
+    def extend(self, checks: Sequence[VerificationCheck]) -> None:
+        self.checks.extend(checks)
+
+    def counts(self) -> dict[str, int]:
+        out = {"passed": 0, "failed": 0, "uncertain": 0, "not_applicable": 0}
+        for c in self.checks:
+            out[c.status] += 1
+        return out
+
+    def overall_status(self) -> str:
+        if any(c.status == "failed" for c in self.checks):
+            return "failed"
+        if self.independent_review_verdict and self.independent_review_verdict.upper() != "PASS":
+            return "failed"
+        if not self.checks or any(c.status == "uncertain" for c in self.checks):
+            return "uncertain"
+        return "passed"
+
+    def to_dict(self, *, objective: float | None = None, o_naive: float = 0.0) -> dict[str, Any]:
+        return {
+            "mission_id": self.mission_id,
+            "overall_status": self.overall_status(),
+            "counts": self.counts(),
+            "ple_score_preview": ple_score_preview(self.checks, objective=objective, o_naive=o_naive),
+            "independent_review_verdict": self.independent_review_verdict,
+            "independent_review_notes": self.independent_review_notes,
+            "checks": [c.to_dict() for c in self.checks],
+        }

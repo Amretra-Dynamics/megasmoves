@@ -1,0 +1,9 @@
+# Pinned runtime dependencies for Megas Moves Physical (PLE serve container)
+# Verified in Python 3.12 on Linux x86_64.
+openai==3.76.1
+websockets==15.0.1
+PyYAML==6.0.5
+jsonschema==4.26.0
+openpyxl==3.1.5
+python-docx==1.2.0
+pypdf==5.9.0

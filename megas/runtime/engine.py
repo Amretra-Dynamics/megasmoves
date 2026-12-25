@@ -1,0 +1,346 @@
+# Copyright 2026 Amretra Dynamics
+# SPDX-License-Identifier: Apache-2.0
+"""Megas Moves Physical autonomous 14-step engineering runtime.
+
+Reuses EnvironmentAdapter, EngineeringContextStore, EngineeringTaskGraph,
+MatterPkg EngineeringResolver, ModelProvider, ToolRegistry, ProgressLoopDetector,
+ExecutionCheckpoint, and VerificationReport.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import time
+import uuid
+from typing import Any
+
+from matterpkg.resolver.resolver import EngineeringResolver
+from megas.adapters.base import EnvironmentAdapter
+from megas.context.fabric import EngineeringContextStore
+from megas.execution.roles import ROLES
+from megas.models.provider import (
+    ModelCutOff,
+    ModelOutOfTime,
+    ModelProvider,
+    parse_tool_arguments,
+)
+from megas.planning.task_graph import EngineeringTaskGraph, EngineeringTaskNode
+from megas.recovery.checkpoint import ExecutionCheckpoint, ProgressLoopDetector
+from megas.tools.registry import ToolRegistry
+from megas.verification.engine import (
+    VerificationReport,
+    verify_artifact_bytes,
+    verify_cross_discipline_consistency,
+)
+
+WRAP_UP_PROMPT = {
+    "role": "user",
+    "content": "Time budget for this step is reached. Stop calling tools and return your concise answer now.",
+}
+MAX_REPAIR_ROUNDS = 2
+MIN_STEP_SEC = 45.0
+FINAL_MARGIN_SEC = 180.0
+MAX_EMPTY_NUDGES = 2
+MAX_TURNS_PER_STEP = 80
+
+
+class MegasPhysicalRuntime:
+    """Environment-agnostic autonomous engineering execution engine."""
+
+    def __init__(
+        self,
+        adapter: EnvironmentAdapter,
+        provider: ModelProvider,
+        *,
+        resolver: EngineeringResolver | None = None,
+        checkpoint_path: str | Path | None = None,
+        max_repair_rounds: int = MAX_REPAIR_ROUNDS,
+        max_turns_per_step: int = MAX_TURNS_PER_STEP,
+        environment_name: str = "ple",
+    ):
+        self.mission_id = f"mission_{uuid.uuid4().hex[:12]}"
+        self.adapter = adapter
+        self.provider = provider
+        self.resolver = resolver or EngineeringResolver(environment=environment_name)
+        self.context = EngineeringContextStore(self.mission_id)
+        self.plan = EngineeringTaskGraph(mission_id=self.mission_id)
+        self.verifier = VerificationReport(self.mission_id)
+        self.checkpoint = ExecutionCheckpoint(mission_id=self.mission_id, stage="initialized")
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+        self.loop_detector = ProgressLoopDetector()
+        self.max_repair_rounds = max_repair_rounds
+        self.max_turns_per_step = max_turns_per_step
+        self.tools = ToolRegistry(adapter, self.resolver, self.context, self.plan, self.verifier)
+        self.mcp_note = ""
+        self.stage_history: list[str] = []
+
+    def _record_stage(self, stage: str) -> None:
+        self.stage_history.append(stage)
+        self.checkpoint.stage = stage
+        if stage not in self.checkpoint.completed_steps:
+            self.checkpoint.completed_steps.append(stage)
+        self.checkpoint.deliverables_written = list(self.tools.files_written)
+        self.checkpoint.task_graph_snapshot = self.plan.snapshot()
+        self.checkpoint.verification_summary = self.verifier.to_dict()
+        if self.checkpoint_path:
+            self.checkpoint.save(self.checkpoint_path)
+
+    def _init_lifecycle_graph(self, instruction: str) -> None:
+        """Seed the 14-step engineering lifecycle skeleton if empty."""
+        self.context.ingest_document("evaluator://task/instruction", instruction, trust="evaluator_task")
+        self.context.record_item("requirements", {"id": "mission", "description": instruction[:500]}, source_ref="evaluator://task/instruction", status="confirmed")
+        steps = [
+            ("intake", "Receive engineering assignment and inspect files/tools", "common", []),
+            ("analyze", "Identify deliverables, constraints, standards, and unknowns", "common", ["intake"]),
+            ("plan", "Construct dependency-aware engineering plan and resolve MatterPkg", "common", ["analyze"]),
+            ("execute", "Execute calculations and generate requested deliverables", "cross_discipline", ["plan"]),
+            ("verify", "Independently verify numerical, physical, cross-discipline, and artifact checks", "cross_discipline", ["execute"]),
+            ("complete", "Reconcile deliverables and submit final engineering summary", "common", ["verify"]),
+        ]
+        for nid, obj, disc, deps in steps:
+            self.plan.add_node(EngineeringTaskNode(id=nid, objective=obj, discipline=disc, dependencies=deps))
+
+    async def _run_role_loop(
+        self,
+        role_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        wrap_up_at_remaining: float,
+        read_only: bool,
+        set_final: bool = False,
+    ) -> str:
+        role_tools = self.tools.defs_for_role(read_only=read_only)
+        nudges = 0
+        head = ""
+        for _turn in range(self.max_turns_per_step):
+            left = self.adapter.time_left()
+            wrap_up = left is not None and left < wrap_up_at_remaining
+            if wrap_up and messages[-1:] != [WRAP_UP_PROMPT]:
+                messages.append(dict(WRAP_UP_PROMPT))
+            reserve = 0.0 if left is None else (min(60.0, max(5.0, left - 5.0)) if wrap_up else wrap_up_at_remaining)
+            try:
+                reply = await self.provider.complete(
+                    messages,
+                    role_tools,
+                    tool_choice="none" if wrap_up else "auto",
+                    time_left_fn=self.adapter.time_left,
+                    reserve_sec=reserve,
+                    on_log=self.adapter.log,
+                    on_usage=self.adapter.usage,
+                )
+            except (ModelCutOff, ModelOutOfTime) as exc:
+                await self.adapter.log(f"{role_id} stopped cleanly: {exc}")
+                return head
+            parsed_args = [parse_tool_arguments(c) for c in reply.calls.values()]
+            if reply.text or reply.calls:
+                messages.append(reply.to_message())
+            text = (head + reply.text).strip()
+            if set_final and text and hasattr(self.adapter, "final_message"):
+                setattr(self.adapter, "final_message", text)
+            if wrap_up or not reply.calls:
+                if wrap_up or (text and reply.finish != "length") or nudges >= MAX_EMPTY_NUDGES:
+                    return text
+                nudges += 1
+                head = text
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Continue where your reply was cut off; write large artifacts with write_file."
+                        if reply.finish == "length"
+                        else "Continue and finish with your concise answer."
+                    ),
+                })
+                continue
+            nudges = 0
+            head = ""
+            stall_triggered = False
+            for call, args in zip(reply.calls.values(), parsed_args):
+                canon = json.dumps(args, sort_keys=True) if isinstance(args, dict) else str(args)
+                is_write = call["name"] in ("write_file", "edit_file", "plan_update", "context_record")
+                if isinstance(args, dict):
+                    result = await self.tools.execute(call["name"], args)
+                else:
+                    result = args
+                loop_state = self.loop_detector.record_call(call["name"], canon, made_progress=is_write and not result.startswith("error:"))
+                if loop_state["stalled"]:
+                    stall_triggered = True
+                    result += f"\n[LOOP GUARD: {loop_state['reason']} Change strategy, verify current files, or conclude.]"
+                    await self.adapter.log(f"loop guard triggered in {role_id}: {loop_state['reason']}")
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            if stall_triggered:
+                messages.append({
+                    "role": "user",
+                    "content": "Loop guard triggered due to repeated identical calls or lack of progress. Switch approach or finalize with current evidence.",
+                })
+            left = self.adapter.time_left()
+            if left is not None:
+                messages[-1]["content"] += f"\n[{max(0, int((left - wrap_up_at_remaining) // 60))} min left in step]"
+            self.provider.compact_messages(messages)
+        return head
+
+    async def solve(self, instruction: str) -> str:
+        total_time = self.adapter.time_left()
+
+        def until_share(share: float) -> float:
+            if total_time is None:
+                return 0.0
+            return min(total_time * share, max(0.0, total_time - 1.0))
+
+        def has_time(wrap_up_at: float) -> bool:
+            left = self.adapter.time_left()
+            return left is None or (left - wrap_up_at) >= MIN_STEP_SEC
+
+        # Step 1-2: Intake & MCP discovery
+        self._init_lifecycle_graph(instruction)
+        self.mcp_note = await self.tools.discover_mcp()
+        self.plan.mark_status("intake", "completed", evidence_ref=f"mcp_tools:{len(self.tools.mcp_tools)}")
+        self._record_stage("intake_completed")
+
+        # Short-budget fast path: for tiny tasks (e.g., smoke tests with < 600s) use direct execution + deterministic verification
+        direct_mode = total_time is not None and total_time < 600.0
+        finish_margin = FINAL_MARGIN_SEC if total_time is None else min(FINAL_MARGIN_SEC, total_time * 0.15)
+        self.tools.finish_margin_sec = finish_margin
+
+        brief = ""
+        plan_text = ""
+        if not direct_mode:
+            # Step 3-5: Project Analyst (deliverables, constraints, standards, unknowns)
+            analyst_role = ROLES["project_analyst"]
+            analyst_msgs = [
+                {"role": "system", "content": analyst_role.system_prompt.format(workdir=self.adapter.workdir, mcp_note=self.mcp_note)},
+                {"role": "user", "content": instruction},
+            ]
+            brief = await self._run_role_loop(
+                "project_analyst", analyst_msgs, wrap_up_at_remaining=until_share(analyst_role.time_share_end), read_only=True
+            )
+            self.plan.mark_status("analyze", "completed", evidence_ref="role:project_analyst")
+            self._record_stage("analysis_completed")
+
+            # Step 6-7: Chief Engineer (task graph + MatterPkg resolution)
+            chief_role = ROLES["chief_engineer"]
+            if has_time(until_share(chief_role.time_share_end)):
+                chief_msgs = [
+                    {"role": "system", "content": chief_role.system_prompt.format(workdir=self.adapter.workdir, mcp_note=self.mcp_note)},
+                    {"role": "user", "content": f"## Task\n{instruction}\n\n## Project Analysis\n{brief}"},
+                ]
+                plan_text = await self._run_role_loop(
+                    "chief_engineer", chief_msgs, wrap_up_at_remaining=until_share(chief_role.time_share_end), read_only=False
+                )
+            self.plan.mark_status("plan", "completed", evidence_ref="role:chief_engineer")
+            self._record_stage("planning_completed")
+        else:
+            self.plan.mark_status("analyze", "completed", evidence_ref="fast_path")
+            self.plan.mark_status("plan", "completed", evidence_ref="fast_path")
+
+        # Step 8-9: Execution Specialist (engineering calculations & deliverable generation)
+        exec_role = ROLES["execution_specialist"]
+        exec_prompt = instruction
+        if brief or plan_text:
+            exec_prompt += f"\n\n## Project Analysis\n{brief}\n\n## Engineering Plan\n{plan_text}"
+        exec_msgs = [
+            {"role": "system", "content": exec_role.system_prompt.format(workdir=self.adapter.workdir, mcp_note=self.mcp_note)},
+            {"role": "user", "content": exec_prompt},
+        ]
+        summary = await self._run_role_loop(
+            "execution_specialist",
+            exec_msgs,
+            wrap_up_at_remaining=finish_margin if direct_mode else until_share(exec_role.time_share_end),
+            read_only=False,
+            set_final=True,
+        )
+        self.plan.mark_status("execute", "completed", evidence_ref=f"files:{len(self.tools.files_written)}")
+        self._record_stage("execution_completed")
+
+        # Step 10-12: Deterministic verification + Independent Verification Engineer + Repair Loop
+        await self._refresh_deterministic_verification()
+
+        if not direct_mode:
+            ver_role = ROLES["verification_engineer"]
+            for round_idx in range(self.max_repair_rounds):
+                if not has_time(until_share(ver_role.time_share_end)):
+                    break
+                self.verifier.independent_review_verdict = None
+                self.verifier.independent_review_notes = ""
+                review_prompt = (
+                    f"## Task\n{instruction}\n\n## Engineering Plan\n{plan_text}\n\n"
+                    f"## Files Written\n{self.tools.files_written}\n\n"
+                    f"## Specialist Summary\n{summary}\n\n"
+                    f"## Deterministic Verification Snapshot\n{json.dumps(self.verifier.to_dict(), indent=2)[:8000]}"
+                )
+                ver_msgs = [
+                    {"role": "system", "content": ver_role.system_prompt.format(workdir=self.adapter.workdir, mcp_note=self.mcp_note)},
+                    {"role": "user", "content": review_prompt},
+                ]
+                verdict = await self._run_role_loop(
+                    "verification_engineer",
+                    ver_msgs,
+                    wrap_up_at_remaining=until_share(ver_role.time_share_end),
+                    read_only=True,
+                )
+                normalized = verdict.strip("*_. \r\n\t").upper()
+                self.verifier.independent_review_verdict = "PASS" if normalized in ("PASS",) else ("UNCERTAIN" if not normalized else "FAIL")
+                self.verifier.independent_review_notes = verdict[:4000]
+                await self.adapter.log(f"verification round {round_idx + 1}: {self.verifier.independent_review_verdict}")
+                if self.verifier.independent_review_verdict == "PASS" or not has_time(finish_margin):
+                    break
+                exec_msgs.append({
+                    "role": "user",
+                    "content": (
+                        f"Independent verification round {round_idx + 1} reported gaps:\n{verdict}\n\n"
+                        "Fix every identified gap, re-verify deliverables, and reply with your updated summary."
+                    ),
+                })
+                summary = await self._run_role_loop(
+                    "execution_specialist",
+                    exec_msgs,
+                    wrap_up_at_remaining=finish_margin,
+                    read_only=False,
+                    set_final=True,
+                ) or summary
+                await self._refresh_deterministic_verification()
+                self._record_stage(f"repair_round_{round_idx + 1}")
+
+        self.plan.mark_status("verify", "verified", evidence_ref=f"overall:{self.verifier.overall_status()}")
+        self._record_stage("verification_completed")
+
+        # Step 13-14: Final Reviewer reconciliation (when time permits and not trivial direct mode)
+        final = summary or getattr(self.adapter, "final_message", "")
+        if not direct_mode and self.tools.files_written and has_time(finish_margin):
+            rev_role = ROLES["final_reviewer"]
+            rev_msgs = [
+                {"role": "system", "content": rev_role.system_prompt},
+                {"role": "user", "content": (
+                    f"## Task\n{instruction}\n\n"
+                    f"## Deliverables\n{self.tools.files_written}\n\n"
+                    f"## Verification Report\n{json.dumps(self.verifier.to_dict(), indent=2)[:8000]}\n\n"
+                    f"## Draft Summary\n{final}"
+                )},
+            ]
+            reviewed = await self._run_role_loop(
+                "final_reviewer",
+                rev_msgs,
+                wrap_up_at_remaining=min(finish_margin, until_share(rev_role.time_share_end)),
+                read_only=True,
+                set_final=True,
+            )
+            if reviewed:
+                final = reviewed
+        self.plan.mark_status("complete", "completed", evidence_ref="done")
+        self._record_stage("completed")
+        return final
+
+    async def _refresh_deterministic_verification(self) -> None:
+        """Re-run cross-discipline and per-artifact checks cleanly (no stale failures)."""
+        self.verifier.checks = [
+            c for c in self.verifier.checks
+            if c.check_id != "cross_discipline:conflicts" and not c.check_id.startswith("artifact:")
+        ]
+        self.verifier.add(verify_cross_discipline_consistency(self.context.indexes["conflicting_information"]))
+        for written_path in list(self.tools.files_written):
+            try:
+                raw = await self.adapter.read_file(written_path)
+                self.verifier.extend(verify_artifact_bytes(written_path, raw))
+            except Exception as exc:  # noqa: BLE001
+                await self.adapter.log(f"deterministic artifact check skipped for {written_path}: {exc}")

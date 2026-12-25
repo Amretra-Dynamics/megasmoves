@@ -1,0 +1,123 @@
+{
+  "schema": "amretra.upstream-lock/1",
+  "purpose": "Tracks exact provenance and SHA-256 digests of components adapted into this standalone PLE submission bundle (isolated /opt/harness cannot import external host repos at runtime).",
+  "upstreams": {
+    "google-research/ple": {
+      "commit": "40357c967e22240509792623c54ffd4a61e044d3",
+      "license": "Apache-2.0",
+      "local_audit_path": "/home/devone/.gemini/antigravity/scratch/ple-audit/ple",
+      "files_referenced": [
+        "docs/protocol.md",
+        "docs/models.md",
+        "docs/rules.md",
+        "docs/artifacts.md",
+        "kit/models.py",
+        "kit/protocol.py",
+        "kit/spec.py",
+        "kit/check.py",
+        "kit/model_proxy/effort_default.py",
+        "sample_submissions/custom-openai/serve.py"
+      ]
+    },
+    "Amretra-Dynamics/megasmoves": {
+      "commit": "a4c229a534025d31bcbad00fdab0e377a103ff93",
+      "license": "Amretra Dynamics source (no root LICENSE file present at a4c229a5)",
+      "local_audit_path": "/home/devone/Projects/megasmoves",
+      "adapted_files": [
+        {
+          "source": "worker/megas/auto_task_graph.py",
+          "sha256": "872cbeee140659e18ca5cce3c742e0cb8d2ba47a8b72ff55e87949d6084054e8",
+          "target": "megas/planning/task_graph.py",
+          "adaptation": "Generalized software/DevmergeAI nodes into engineering disciplines with downstream assumption invalidation; removed desktop policy import."
+        },
+        {
+          "source": "worker/megas/task_dependencies.py",
+          "sha256": "6ca96292818e525cd676a35fc8e9ae5307a8a84e62fadfe582700e76783a93c8",
+          "target": "megas/planning/task_graph.py",
+          "adaptation": "Cycle detection and missing-predecessor validation reused in validate_dependencies()."
+        },
+        {
+          "source": "worker/megas/work_planning.py",
+          "sha256": "050eb37175d0d7ff6f02031e7c4d0a047063f9f62b6a04da62662ef801f23ee3",
+          "target": "megas/planning/task_graph.py",
+          "adaptation": "Priority ready-queue scheduling adapted without Chitraagni remote calls."
+        },
+        {
+          "source": "worker/megas/auto_retry_gate.py",
+          "sha256": "c06c0e7c0ba3b74d65f1379ee011a55e3309cc7cfa5bd731633cd036069841f2",
+          "target": "megas/recovery/retry_gate.py",
+          "adaptation": "Exponential backoff circuit breaker generalized from 3 auth reasons to 7 model/tool failure categories."
+        },
+        {
+          "source": "worker/megas/development_continuity.py",
+          "sha256": "751d6116cd9d3a08e82d8b43ddacda7c7bc2ede177b13f559262f15b1bc92ff0",
+          "target": "megas/recovery/checkpoint.py",
+          "adaptation": "Atomic checkpoint/revision/non-replay integrity digest pattern without local git root coupling."
+        },
+        {
+          "source": "worker/megas/auto_context_fabric.py",
+          "sha256": "80a3a3928bb25d74942619bf1fbb7f8652c063c30951414f4fc72337b187f338",
+          "target": "megas/context/fabric.py",
+          "adaptation": "ContextDocument/Excerpt/Selection, provenance digests, budget ranking, and untrusted-data framing without auto_chitraagni."
+        },
+        {
+          "source": "worker/megas/policy.py",
+          "sha256": "0c3b283e6a37ed625101b864212f73cbf4449a25122715e1b54ade88547db350",
+          "target": "megas/context/policy.py",
+          "adaptation": "Secret redaction and command guard extended with PLE kit key prefixes and prompt-injection detection."
+        },
+        {
+          "source": "worker/megas/mcp/validation.py",
+          "sha256": "89636fd78c98b8538bfe1485aabc9232a7ccb7682924dec4589a85f55000db7b",
+          "target": "megas/vendor/mcp_validation.py",
+          "vendored_exact": true,
+          "adaptation": "Verbatim reuse (byte-for-byte identical). Wired into ToolRegistry MCP calls and DigitalCapabilityBridge."
+        },
+        {
+          "source": "worker/megas/bounded_io.py",
+          "sha256": "7d85be42c6a3a1a5082bf5d43f209ad3a89de210d3e152a0a312973090e1356b",
+          "target": "megas/vendor/bounded_io.py",
+          "vendored_exact": true,
+          "adaptation": "Verbatim reuse (byte-for-byte identical). Wired into LocalWorkspaceAdapter.read_file with 10 MB PLE bound."
+        },
+        {
+          "source": "worker/megas/mcp/protocol.py",
+          "sha256": "733e51def5f651fa5ded39429590aff16be4bcbc08eb634eb6a5fe3bfb1282d1",
+          "target": "megas/adapters/ple/mcp.py",
+          "adaptation": "Transport remains PLE adapter.http (no direct urllib/stdio in isolated harness); pagination cursor-cycle & 4096-tool caps reused from _listed()."
+        }
+      ]
+    },
+    "Amretra-Dynamics/MatterPkg": {
+      "commit": "db16f23",
+      "license": "Apache-2.0",
+      "local_audit_path": "/home/devone/Documents/Kiroween/MatterPkg",
+      "adapted_files": [
+        {
+          "source": "src/matterpkg.mjs",
+          "sha256": "522109a54e6cd9cd8aa224600d11eb3a9c81cb51365e20f9f97de6faee23899b",
+          "target": "matterpkg/runtime/compat.py",
+          "adaptation": "Direct Python port of schema 1 & 2 validation, resolution, load provenance, fixture execution, and verifyTaskOutcome."
+        },
+        {
+          "source": "src/lock.mjs",
+          "sha256": "3c04f5b7d7917e7246751817034e290531efbbbd3996c99378b6524e392c6ccb",
+          "target": "matterpkg/resolver/resolver.py",
+          "adaptation": "Direct Python port of matterpkg.fixture-lock/1 with byte-for-byte SHA-256 parity test."
+        },
+        {
+          "source": "src/admission.mjs",
+          "sha256": "7d482a3850d652a9c7027a7ce6a82e1591cb3f14dc28fa348b3b385aebe8e3fe",
+          "target": "matterpkg/runtime/compat.py",
+          "adaptation": "Direct Python port of admitPlacement."
+        },
+        {
+          "source": "src/native.mjs",
+          "sha256": "028061a6c6c98411fd70ea5810581be8a641e45240a47415faaa231f7d46df5f",
+          "target": "matterpkg/runtime/compat.py",
+          "adaptation": "Direct Python port of canonicalJson, identityDigest, and verifyIdentity for binding package metadata/digests."
+        }
+      ]
+    }
+  }
+}
