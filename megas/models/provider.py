@@ -306,6 +306,7 @@ class ModelProvider:
         req_effort = reasoning_effort if reasoning_effort is not None else os.environ.get("REASONING_EFFORT")
         self.reasoning_effort = normalize_effort(self.model_name, req_effort)
         self.token_limit_param = "max_completion_tokens"
+        self.send_stream_options = True
         self.retry_gate = RetryGate(minimum=2.0, maximum=90.0, max_retries=5)
         self.accounting = TokenAccounting()
         self.client = client or openai.AsyncOpenAI(
@@ -331,9 +332,10 @@ class ModelProvider:
             "model": self.model_name,
             "messages": mark_claude_cache(messages, self.model_name),
             "stream": True,
-            "stream_options": {"include_usage": True},
             self.token_limit_param: self.max_output,
         }
+        if self.send_stream_options:
+            kwargs["stream_options"] = {"include_usage": True}
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = safe_choice
@@ -442,6 +444,9 @@ class ModelProvider:
             return self.compact_messages(messages, force=True)
         if self.token_limit_param == "max_completion_tokens" and "max_completion_tokens" in error and UNSUPPORTED_RE.search(error):
             self.token_limit_param = "max_tokens"
+            return True
+        if self.send_stream_options and "stream_options" in error and UNSUPPORTED_RE.search(error):
+            self.send_stream_options = False
             return True
         if self.reasoning_effort and re.search(r"reasoning[._]effort", error):
             self.reasoning_effort = None

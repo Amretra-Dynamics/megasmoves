@@ -1,10 +1,11 @@
 # Known Limitations and External Blockers
 
-Updated: 2026-12-23. See [progress-ledger.md](progress-ledger.md) for exact command evidence and verification taxonomy.
+Updated: 2026-12-26. See [master-development-ledger.md](master-development-ledger.md) and [progress-ledger.md](progress-ledger.md) for exact command evidence and verification taxonomy.
 
 ## Resolved Environment Items
 
-- **Docker installed & verified**: `docker.io` `29.1.3` (`storage=overlayfs`); real official `kit check --no-smoke --cancel-test` exited `0` (with local stub proxy for `model` — live Vertex AI NOT yet run): `[PASS] submission.yaml`, `[PASS] files: 85 files`, `[PASS] build: bundle 122 MiB, built in 37 s`, `[PASS] model` (local stub), `[PASS] listen: websocket accepted 2 s after start`, `[PASS] cancel: done within 10 s of the cancel`.
+- **Docker installed & verified on `720269e`**: `docker.io` `29.1.3` (`storage=overlayfs`); real official `kit check --no-smoke --cancel-test` exited `0` (with local stub proxy for `model` — live inference NOT yet run): `[PASS] submission.yaml`, `[PASS] files: 89 files`, `[PASS] build: bundle 122 MiB, built in 76 s; image plebench-serve:deff31d08257579d`, `[PASS] model` (local stub), `[PASS] listen: websocket accepted 2 s after start`, `[PASS] cancel: done within 10 s of the cancel`.
+- **Linux storage expanded**: `96G` free (`678G` total, `582G` used, `86%`). RAM headroom remains tight (`5.0Gi` available / `30Gi` total, swap `4.0Gi` full) — keep PLE `--trials 1`.
 - **Hugging Face gated dataset access GRANTED**: `google/physical-engineerings-last-exam` (`956 MB`, commit `a10b6d1`) access request approved on the signed-in HF account.
 - **Kaggle competition rules ACCEPTED**: deadline confirmed Jan 6, 2027 05:29 GMT+5:30.
 - **`uv` installed** (user-space): `uv 0.11.23 (x86_64-unknown-linux-gnu)`.
@@ -18,13 +19,10 @@ Updated: 2026-12-23. See [progress-ledger.md](progress-ledger.md) for exact comm
 1. **Hugging Face read token (`HF_TOKEN`)**
    - Gated access to `google/physical-engineerings-last-exam` is **granted**, but creating a token at `https://huggingface.co/settings/tokens` redirected to Hugging Face's protected password confirmation page (`/security-checkup`).
    - Owner action: confirm password in the open Chrome tab, create a read-only token, and store it as `HF_TOKEN=...` in an uncommitted `local.env` (or save to Megas Credentials vault).
-2. **Google Cloud ADC / Vertex AI billing authorization missing**
-   - Active `gcloud` account present (no default project set; `application_default_credentials.json` absent; `MODEL_PROXY_URL`/`MODEL_PROXY_KEY` unset).
-   - GCP project audit (read-only; no APIs enabled or billing modified):
-     - Two projects have billing disabled (`aiplatform.googleapis.com` not enabled).
-     - One existing project has open billing enabled with `compute.googleapis.com` enabled, but `aiplatform.googleapis.com` is NOT enabled.
-   - **Important cost warning:** Per `google-research/ple/docs/models.md`, hidden test evaluation is sponsored by Google, whereas **local dev runs via `kit/model_proxy/start.sh` bill your own GCP project** (unless using a local/self-hosted model for dev iterations via `docs/local-models.md`). Confirm budget before enabling `aiplatform.googleapis.com` or running paid dev-set inference.
-   - Owner action: choose project, authorize budget, enable Vertex AI, run `gcloud auth application-default login`, and start `kit/model_proxy/start.sh` against the authorized project.
+2. **Zero-cost dev inference key (`MODEL_API_KEY`) or Vertex AI billing decision**
+   - Live Kaggle Evaluation (2026-12-26) explicitly confirms **no Google Cloud / Vertex AI billing account is required for local dev**: any self-hosted open-weight or personal API model may generate dev `artifacts/`.
+   - A `GroqCloud Megas Auto free inference` entry exists in Megas Credentials (`authorized_scope`, no secret extracted or printed). The local host has no GPU, no local LLM server binary, and only `5.0Gi` available RAM.
+   - Owner action: export your permitted free-tier `MODEL_API_KEY` into `local.env` outside the repo (or choose a GCP project + authorize budget if running `google-cloud/*` via `kit/model_proxy/start.sh`). No paid APIs were purchased or enabled, and Kaggle notebooks are not used as inference tunnels.
 3. **Kaggle CLI credentials missing (browser rules already accepted!)**
    - Verified in Chrome: signed in on Kaggle, competition rules **already accepted** (`"You have accepted the rules for this competition. Good luck!"`), deadline confirmed **Jan 6, 2027 at 5:29 AM GMT+5:30** (`13 days to go`).
    - Also confirmed from live Kaggle Overview: final entry requires a **Kaggle Writeup (≤ 2,000 words)** covering all 5 Stage 1 rubric criteria, a cover image, 3 figures (architecture diagram, score-vs-cost plot, failure breakdown on 29 dev tasks), GitHub repo URL + 40-char commit SHA, `Apache-2.0` or `MIT` `LICENSE`, unpacked `artifacts/`, passing `kit check` and `kit artifacts`, and `ple-submission` GitHub App if private during competition.
