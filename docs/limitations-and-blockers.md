@@ -24,8 +24,8 @@ Updated: 2026-12-27. See [master-development-ledger.md](master-development-ledge
    - Verified Antigravity SDK (`google-antigravity`) requires `GEMINI_API_KEY` — no documented subscription-backed OpenAI-compatible HTTP proxy exists.
    - Local host has no GPU, no local LLM server binary, and only `4.3Gi` free RAM. Kaggle `GPU T4 x2` cannot run nested Docker for `eval/run.py` and must NOT be used as an inference tunnel.
    - Optional path (no paid spending): supply a permitted zero-cost `MODEL_API_KEY` (or run an offline self-contained open-weight model experiment on Kaggle T4×2 against a single public dev task). No paid APIs were purchased or enabled.
-2. **Kaggle CLI / Writeup finalization**
-   - `kaggle` CLI `2.2.5` is now authenticated (`ACCESS_TOKEN`). Both private `GPU T4 x2` jobs are queued; outputs pending worker allocation.
+2. **Kaggle Round 2 (`Version #2`) & Writeup finalization**
+   - `kaggle` CLI `2.2.5` is authenticated (`ACCESS_TOKEN`). **Round 1 `COMPLETE`** on real `2× Tesla T4` (`0.03h / 30.00h` GPU used; `564.3M` env-steps/s FP32 at `65,536`, `max_err=0.0`; DQN v1 `15/50` unseen maps). **Round 2 (`Version #2`)** pushed & `QUEUED` with CUDA warmup + Barrier + 2-node thermal RC + Double-DQN.
    - Live Kaggle Overview requires a Writeup (`< 2,000` words, 5 rubric criteria — all 100 pts captured), cover image, 3 figures, 40-char SHA, `artifacts/`, `kit check`, and `kit artifacts`. Confirm on Kaggle Discussion whether `google-cloud/gemini-helium` (12th model in `40357c9`) is accepted for Stage 2 judging vs the 11 listed on Kaggle's table.
 
 ## Known Technical Limitations
