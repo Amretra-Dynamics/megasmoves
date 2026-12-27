@@ -4,10 +4,11 @@ Updated: 2026-12-27. See [master-development-ledger.md](master-development-ledge
 
 ## Resolved Environment Items
 
-- **Docker installed & verified on `720269e`**: `docker.io` `29.1.3` (`storage=overlayfs`); real official `kit check --no-smoke --cancel-test` exited `0` (with local stub proxy for `model` — live inference NOT yet run): `[PASS] submission.yaml`, `[PASS] files: 89 files`, `[PASS] build: bundle 122 MiB, built in 76 s; image plebench-serve:deff31d08257579d`, `[PASS] model` (local stub), `[PASS] listen: websocket accepted 2 s after start`, `[PASS] cancel: done within 10 s of the cancel`.
-- **Hugging Face `HF_TOKEN` resolved & 12 pure `checks` tasks downloaded**: read-only token minted (`ple-dev-readonly`, saved encrypted in Megas Credentials & `0o600` locally, never committed); `HfApi.whoami()` verified; **12/12 `checks` dev tasks** downloaded at `a10b6d1b56534e2b029615b9df903e13d0a20ad7` (`338M`, `814` files; disk `89G` free).
+- **Docker installed & verified on `4703edd`**: `docker.io` `29.1.3` (`storage=overlayfs`); real official `kit check --no-smoke --cancel-test` exited `0` (with local stub proxy for `model` — live inference NOT yet run): `[PASS] submission.yaml`, `[PASS] files: 90 files`, `[PASS] build: bundle 127 MiB, built in 50 s; image plebench-serve:a39fa333cc3d93c6`, `[PASS] model` (local stub), `[PASS] listen: websocket accepted 2 s after start`, `[PASS] cancel: done within 10 s of the cancel`.
+- **12/12 `checks` workspace context benchmark verified**: `EngineeringContextStore` ingested all 12 downloaded `checks` tasks (`environment/` + `instruction.md` only, `tests/` strictly unread) in **`77.38 s`**, **`0` errors**, **`296.5 MB` max RSS**, `q_docs=8/...` diverse documents per task, `0` false-positive injections.
+- **Hugging Face `HF_TOKEN` resolved & 12 pure `checks` tasks downloaded**: read-only token minted (`ple-dev-readonly`, saved encrypted in Megas Credentials & `0o600` locally, never committed); `HfApi.whoami()` verified; **12/12 `checks` dev tasks** downloaded at `a10b6d1b56534e2b029615b9df903e13d0a20ad7` (`338M`, `814` files; disk `88G` free).
 - **Kaggle CLI enabled (`ACCESS_TOKEN`)**: `build4mbottom` authenticated; both private internet-off research notebooks pushed to real free `GPU T4 x2` (`--accelerator NvidiaTeslaT4`).
-- **Linux storage expanded**: `89G` free (`678G` total, `589G` used, `87%`). RAM headroom remains tight (`5.0Gi` available / `30Gi` total, swap `4.0Gi` full) — keep PLE `--trials 1`.
+- **Linux storage expanded**: `88G` free (`678G` total, `590G` used, `88%`). RAM headroom remains tight (`4.3Gi` available / `30Gi` total, swap `4.0Gi` full) — keep PLE `--trials 1`.
 - **Hugging Face gated dataset access GRANTED**: `google/physical-engineerings-last-exam` (`956 MB`, commit `a10b6d1`) access request approved on the signed-in HF account.
 - **Kaggle competition rules ACCEPTED**: deadline confirmed Jan 6, 2027 05:29 GMT+5:30.
 - **`uv` installed** (user-space): `uv 0.11.23 (x86_64-unknown-linux-gnu)`.
@@ -21,7 +22,7 @@ Updated: 2026-12-27. See [master-development-ledger.md](master-development-ledge
 1. **No free, policy-compliant OpenAI-compatible dev endpoint wired for Dockerized `eval/run.py`**
    - Live Kaggle Evaluation (2026-12-26) explicitly confirms **no Google Cloud / Vertex AI billing account is required for local dev**: any self-hosted open-weight or personal API model may generate dev `artifacts/`.
    - Verified Antigravity SDK (`google-antigravity`) requires `GEMINI_API_KEY` — no documented subscription-backed OpenAI-compatible HTTP proxy exists.
-   - Local host has no GPU, no local LLM server binary, and only `5.0Gi` free RAM. Kaggle `GPU T4 x2` cannot run nested Docker for `eval/run.py` and must NOT be used as an inference tunnel.
+   - Local host has no GPU, no local LLM server binary, and only `4.3Gi` free RAM. Kaggle `GPU T4 x2` cannot run nested Docker for `eval/run.py` and must NOT be used as an inference tunnel.
    - Optional path (no paid spending): supply a permitted zero-cost `MODEL_API_KEY` (or run an offline self-contained open-weight model experiment on Kaggle T4×2 against a single public dev task). No paid APIs were purchased or enabled.
 2. **Kaggle CLI / Writeup finalization**
    - `kaggle` CLI `2.2.5` is now authenticated (`ACCESS_TOKEN`). Both private `GPU T4 x2` jobs are queued; outputs pending worker allocation.

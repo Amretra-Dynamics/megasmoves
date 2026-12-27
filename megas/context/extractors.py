@@ -22,11 +22,22 @@ def extract_text_from_bytes(path: str, raw: bytes, *, max_chars: int = 200_000) 
 
             reader = PdfReader(io.BytesIO(raw))
             chunks = []
+            total_chars = 0
+            omitted_pages = 0
+            num_pages = len(reader.pages)
             for idx, page in enumerate(reader.pages, 1):
                 txt = page.extract_text() or ""
                 if txt.strip():
-                    chunks.append(f"--- Page {idx} ---\n{txt}")
-            joined = "\n\n".join(chunks) or f"(PDF with {len(reader.pages)} page(s); no extractable text — may be scanned image)"
+                    chunk = f"--- Page {idx} ---\n{txt}"
+                    chunks.append(chunk)
+                    total_chars += len(chunk) + 2
+                    if total_chars >= max_chars:
+                        omitted_pages = num_pages - idx
+                        break
+            joined = "\n\n".join(chunks) or f"(PDF with {num_pages} page(s); no extractable text — may be scanned image)"
+            if omitted_pages > 0:
+                suffix = f"\n\n... ({omitted_pages} more page(s) omitted past max_chars={max_chars})"
+                return (joined[: max_chars - len(suffix)] + suffix), "pdf_text"
             return joined[:max_chars], "pdf_text"
         except Exception as exc:  # noqa: BLE001
             return f"(PDF extraction failed: {type(exc).__name__}: {exc})", "pdf_error"
@@ -55,23 +66,27 @@ def extract_text_from_bytes(path: str, raw: bytes, *, max_chars: int = 200_000) 
             wb_f = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
             wb_v = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
             lines: list[str] = []
-            for sheet in wb_f.sheetnames:
-                ws_f, ws_v = wb_f[sheet], wb_v[sheet]
-                lines.append(f"=== Sheet: {sheet} ({ws_f.max_row}x{ws_f.max_column}) ===")
-                for r_idx, row in enumerate(ws_f.iter_rows(values_only=False), 1):
-                    if r_idx > 250:
-                        lines.append(f"... ({ws_f.max_row - 250} more rows omitted)")
-                        break
-                    vals = []
-                    for cell in row:
-                        v = cell.value
-                        cv = ws_v[cell.coordinate].value
-                        if isinstance(v, str) and v.startswith("="):
-                            vals.append(f"{v} [={cv}]" if cv is not None else v)
-                        else:
-                            vals.append("" if v is None else str(v))
-                    if any(vals):
-                        lines.append(f"R{r_idx}: " + " | ".join(vals))
+            try:
+                for sheet in wb_f.sheetnames:
+                    ws_f, ws_v = wb_f[sheet], wb_v[sheet]
+                    lines.append(f"=== Sheet: {sheet} ({ws_f.max_row}x{ws_f.max_column}) ===")
+                    for r_idx, row in enumerate(ws_f.iter_rows(values_only=False), 1):
+                        if r_idx > 250:
+                            lines.append(f"... ({ws_f.max_row - 250} more rows omitted)")
+                            break
+                        vals = []
+                        for cell in row:
+                            v = cell.value
+                            cv = ws_v[cell.coordinate].value
+                            if isinstance(v, str) and v.startswith("="):
+                                vals.append(f"{v} [={cv}]" if cv is not None else v)
+                            else:
+                                vals.append("" if v is None else str(v))
+                        if any(vals):
+                            lines.append(f"R{r_idx}: " + " | ".join(vals))
+            finally:
+                wb_f.close()
+                wb_v.close()
             return "\n".join(lines)[:max_chars], "xlsx_sheets_and_formulas"
         except Exception as exc:  # noqa: BLE001
             return f"(XLSX extraction failed: {type(exc).__name__}: {exc})", "xlsx_error"

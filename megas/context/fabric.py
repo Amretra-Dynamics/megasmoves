@@ -188,6 +188,7 @@ class EngineeringContextStore:
         self.inventory: dict[str, InventoryEntry] = {}
         self.documents: dict[str, ContextDocument] = {}
         self.indexes: dict[str, list[dict[str, Any]]] = {cat: [] for cat in INDEX_CATEGORIES}
+        self._index_canons: dict[str, set[str]] = {cat: set() for cat in INDEX_CATEGORIES}
 
     def register_file(
         self,
@@ -248,10 +249,11 @@ class EngineeringContextStore:
             "source_ref": source_ref,
             "status": status,
         }
-        # Deduplicate exact records
+        # Deduplicate exact records in O(1)
         canon = json.dumps(entry, sort_keys=True)
-        existing_canons = {json.dumps(x, sort_keys=True) for x in self.indexes[category]}
-        if canon not in existing_canons:
+        seen = self._index_canons[category]
+        if canon not in seen:
+            seen.add(canon)
             self.indexes[category].append(entry)
             # Detect conflicting measurements/constraints sharing the same `name` or `key`
             key_name = entry.get("name") or entry.get("key")

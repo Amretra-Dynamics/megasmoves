@@ -69,3 +69,39 @@ def test_select_context_diverse_multi_doc_budget() -> None:
     assert len(refs) == 3
     assert "project/ahj_letter.md" in refs
     assert "project/wind_study.md" in refs
+
+
+def test_context_dedup_o1_and_pdf_early_stop(monkeypatch) -> None:
+    import sys
+    import types
+    from megas.context.extractors import extract_text_from_bytes
+
+    store = EngineeringContextStore("m-dedup")
+    stds_text = " ".join(f"ASTM A{i:03d}" for i in range(1, 151))
+    store.ingest_document("spec_a.md", stds_text + " " + stds_text)
+    assert len(store.indexes["standards_references"]) == 150
+    assert len(store._index_canons["standards_references"]) == 150
+
+    calls = 0
+
+    class _FakePage:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def extract_text(self) -> str:
+            nonlocal calls
+            calls += 1
+            return f"page {self._idx} " + ("x" * 200)
+
+    class _FakeReader:
+        def __init__(self, _bio) -> None:
+            self.pages = [_FakePage(i) for i in range(1, 11)]
+
+    fake_mod = types.ModuleType("pypdf")
+    fake_mod.PdfReader = _FakeReader
+    monkeypatch.setitem(sys.modules, "pypdf", fake_mod)
+
+    text, kind = extract_text_from_bytes("big.pdf", b"%PDF-1.7", max_chars=500)
+    assert kind == "pdf_text"
+    assert calls < 10
+    assert "more page(s) omitted past max_chars=500" in text
