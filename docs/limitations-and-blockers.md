@@ -1,11 +1,13 @@
 # Known Limitations and External Blockers
 
-Updated: 2026-12-26. See [master-development-ledger.md](master-development-ledger.md) and [progress-ledger.md](progress-ledger.md) for exact command evidence and verification taxonomy.
+Updated: 2026-12-27. See [master-development-ledger.md](master-development-ledger.md) and [progress-ledger.md](progress-ledger.md) for exact command evidence and verification taxonomy.
 
 ## Resolved Environment Items
 
 - **Docker installed & verified on `720269e`**: `docker.io` `29.1.3` (`storage=overlayfs`); real official `kit check --no-smoke --cancel-test` exited `0` (with local stub proxy for `model` — live inference NOT yet run): `[PASS] submission.yaml`, `[PASS] files: 89 files`, `[PASS] build: bundle 122 MiB, built in 76 s; image plebench-serve:deff31d08257579d`, `[PASS] model` (local stub), `[PASS] listen: websocket accepted 2 s after start`, `[PASS] cancel: done within 10 s of the cancel`.
-- **Linux storage expanded**: `96G` free (`678G` total, `582G` used, `86%`). RAM headroom remains tight (`5.0Gi` available / `30Gi` total, swap `4.0Gi` full) — keep PLE `--trials 1`.
+- **Hugging Face `HF_TOKEN` resolved & 12 pure `checks` tasks downloaded**: read-only token minted (`ple-dev-readonly`, saved encrypted in Megas Credentials & `0o600` locally, never committed); `HfApi.whoami()` verified; **12/12 `checks` dev tasks** downloaded at `a10b6d1b56534e2b029615b9df903e13d0a20ad7` (`338M`, `814` files; disk `89G` free).
+- **Kaggle CLI enabled (`ACCESS_TOKEN`)**: `build4mbottom` authenticated; both private internet-off research notebooks pushed to real free `GPU T4 x2` (`--accelerator NvidiaTeslaT4`).
+- **Linux storage expanded**: `89G` free (`678G` total, `589G` used, `87%`). RAM headroom remains tight (`5.0Gi` available / `30Gi` total, swap `4.0Gi` full) — keep PLE `--trials 1`.
 - **Hugging Face gated dataset access GRANTED**: `google/physical-engineerings-last-exam` (`956 MB`, commit `a10b6d1`) access request approved on the signed-in HF account.
 - **Kaggle competition rules ACCEPTED**: deadline confirmed Jan 6, 2027 05:29 GMT+5:30.
 - **`uv` installed** (user-space): `uv 0.11.23 (x86_64-unknown-linux-gnu)`.
@@ -16,19 +18,14 @@ Updated: 2026-12-26. See [master-development-ledger.md](master-development-ledge
 
 ## Remaining External Blockers Requiring Owner Action
 
-1. **Hugging Face read token (`HF_TOKEN`)**
-   - Gated access to `google/physical-engineerings-last-exam` is **granted**, but creating a token at `https://huggingface.co/settings/tokens` redirected to Hugging Face's protected password confirmation page (`/security-checkup`).
-   - Owner action: confirm password in the open Chrome tab, create a read-only token, and store it as `HF_TOKEN=...` in an uncommitted `local.env` (or save to Megas Credentials vault).
-2. **Zero-cost dev inference key (`MODEL_API_KEY`) or Vertex AI billing decision**
+1. **No free, policy-compliant OpenAI-compatible dev endpoint wired for Dockerized `eval/run.py`**
    - Live Kaggle Evaluation (2026-12-26) explicitly confirms **no Google Cloud / Vertex AI billing account is required for local dev**: any self-hosted open-weight or personal API model may generate dev `artifacts/`.
-   - A `GroqCloud Megas Auto free inference` entry exists in Megas Credentials (`authorized_scope`, no secret extracted or printed). The local host has no GPU, no local LLM server binary, and only `5.0Gi` available RAM.
-   - Owner action: export your permitted free-tier `MODEL_API_KEY` into `local.env` outside the repo (or choose a GCP project + authorize budget if running `google-cloud/*` via `kit/model_proxy/start.sh`). No paid APIs were purchased or enabled, and Kaggle notebooks are not used as inference tunnels.
-3. **Kaggle CLI credentials missing (browser rules already accepted!)**
-   - Verified in Chrome: signed in on Kaggle, competition rules **already accepted** (`"You have accepted the rules for this competition. Good luck!"`), deadline confirmed **Jan 6, 2027 at 5:29 AM GMT+5:30** (`13 days to go`).
-   - Also confirmed from live Kaggle Overview: final entry requires a **Kaggle Writeup (≤ 2,000 words)** covering all 5 Stage 1 rubric criteria, a cover image, 3 figures (architecture diagram, score-vs-cost plot, failure breakdown on 29 dev tasks), GitHub repo URL + 40-char commit SHA, `Apache-2.0` or `MIT` `LICENSE`, unpacked `artifacts/`, passing `kit check` and `kit artifacts`, and `ple-submission` GitHub App if private during competition.
-   - Note: Kaggle Overview text says "11 `google-cloud/*` models" while `google-research/ple` `40357c9` (Dec 21) added `gemini-helium` as the 12th — see [model-list-reconciliation.md](model-list-reconciliation.md).
-   - CLI status: `kaggle` CLI `2.2.5` is installed, `/home/devone/.config/kaggle` is empty (API calls require `kaggle auth login` or `KAGGLE_API_TOKEN`). `gh` CLI is already signed in as `abhinavmusrif`.
-   - Owner action: run `kaggle auth login` (if CLI submission/polling is desired). Submission target: dedicated branch `ple-submission` in existing public `Amretra-Dynamics/megasmoves` repository (do not create a new repo).
+   - Verified Antigravity SDK (`google-antigravity`) requires `GEMINI_API_KEY` — no documented subscription-backed OpenAI-compatible HTTP proxy exists.
+   - Local host has no GPU, no local LLM server binary, and only `5.0Gi` free RAM. Kaggle `GPU T4 x2` cannot run nested Docker for `eval/run.py` and must NOT be used as an inference tunnel.
+   - Optional path (no paid spending): supply a permitted zero-cost `MODEL_API_KEY` (or run an offline self-contained open-weight model experiment on Kaggle T4×2 against a single public dev task). No paid APIs were purchased or enabled.
+2. **Kaggle CLI / Writeup finalization**
+   - `kaggle` CLI `2.2.5` is now authenticated (`ACCESS_TOKEN`). Both private `GPU T4 x2` jobs are queued; outputs pending worker allocation.
+   - Live Kaggle Overview requires a Writeup (`< 2,000` words, 5 rubric criteria — all 100 pts captured), cover image, 3 figures, 40-char SHA, `artifacts/`, `kit check`, and `kit artifacts`. Confirm on Kaggle Discussion whether `google-cloud/gemini-helium` (12th model in `40357c9`) is accepted for Stage 2 judging vs the 11 listed on Kaggle's table.
 
 ## Known Technical Limitations
 

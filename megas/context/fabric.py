@@ -128,18 +128,21 @@ def select_context(
     ranked.sort(key=lambda item: (-item[0], item[1]))
     chosen: list[ContextExcerpt] = []
     used = 0
+    # Cap each single document when multiple match so one huge PDF cannot starve other governing files.
+    per_doc_cap = max_chars if len(ranked) <= 1 or max_items <= 1 else max(800, max_chars // min(max_items, len(ranked)))
     for score, ref, doc in ranked:
         if len(chosen) >= max_items or used >= max_chars:
             break
         remaining = max_chars - used
+        doc_budget = min(remaining, per_doc_cap)
         safe_content = redact_secrets(doc.content)
         flagged = bool(detect_prompt_injection(safe_content))
         snippet = safe_content
         truncated = False
-        if len(snippet) > remaining:
-            if remaining < 200:
+        if len(snippet) > doc_budget:
+            if doc_budget < 200:
                 break
-            snippet = snippet[: remaining - 40] + "\n[... excerpt truncated ...]"
+            snippet = snippet[: doc_budget - 40] + "\n[... excerpt truncated ...]"
             truncated = True
         digest = hashlib.sha256(safe_content.encode("utf-8")).hexdigest()
         chosen.append(
@@ -171,6 +174,9 @@ class InventoryEntry:
     modified_at: str = ""
     relevance: float = 0.0
     processing_status: str = "discovered"  # discovered | indexed | skipped | error
+    doc_status: str = "unclassified"  # unclassified | governing | superseded | other_asset
+    superseded_by: str = ""
+    asset_scope: str = ""
     note: str = ""
 
 
@@ -278,11 +284,41 @@ class EngineeringContextStore:
             "excerpts": [asdict(e) for e in sel.excerpts],
         }
 
+    def mark_document_status(
+        self,
+        path: str,
+        *,
+        status: str,
+        superseded_by: str = "",
+        asset_scope: str = "",
+        note: str = "",
+    ) -> InventoryEntry:
+        """Record whether a project document governs, is superseded, or covers a different asset."""
+        if status not in ("unclassified", "governing", "superseded", "other_asset"):
+            raise ValueError(f"Unsupported doc_status: {status!r}")
+        if path not in self.inventory:
+            self.register_file(path, processing_status="discovered")
+        entry = self.inventory[path]
+        entry.doc_status = status
+        entry.superseded_by = superseded_by
+        entry.asset_scope = asset_scope
+        if note:
+            entry.note = note
+        return entry
+
+    def governing_documents(self) -> list[str]:
+        return sorted(
+            p for p, e in self.inventory.items()
+            if e.doc_status not in ("superseded", "other_asset")
+        )
+
     def summary(self) -> dict[str, Any]:
         return {
             "mission_id": self.mission_id,
             "file_count": len(self.inventory),
             "indexed_count": sum(1 for e in self.inventory.values() if e.processing_status == "indexed"),
+            "superseded_count": sum(1 for e in self.inventory.values() if e.doc_status == "superseded"),
+            "other_asset_count": sum(1 for e in self.inventory.values() if e.doc_status == "other_asset"),
             "index_counts": {k: len(v) for k, v in self.indexes.items()},
             "conflicts": list(self.indexes["conflicting_information"]),
             "deliverables": list(self.indexes["deliverables"]),

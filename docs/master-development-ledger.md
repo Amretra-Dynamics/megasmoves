@@ -1,18 +1,18 @@
 # Amretra Engineering, Simulation & Autonomous Systems — Master Development Ledger
 
-Updated: 2026-12-26 (evening pass)
+Updated: 2026-12-27 (morning pass)
 Public PLE Harness Repo: `/home/devone/Projects/megas-moves-physical` (remote public submission branch: `Amretra-Dynamics/megasmoves:ple-submission`; `main` untouched at `90a699c3fec9eb38c5bcb1d5c973d7642c4e7df2`)
 Private Regressions & Kaggle Kit: `/home/devone/Projects/megas-physical-private-regressions`
 Amretra Simulation (local source): `/home/devone/Documents/ChatGPT/devnetsim` (`amretra_sim/` v`0.2.0` + `devnetsim/` PySide6 UI `0.1.0`, local git `master` with no commits yet)
 Official PLE Kit Audit Clone: `/home/devone/.gemini/antigravity/scratch/ple-audit/ple` (`40357c967e22240509792623c54ffd4a61e044d3`, confirmed HEAD via `ls-remote` 2026-12-26)
 Read-Only Upstream References: `megasmoves` (`a4c229a534025d31bcbad00fdab0e377a103ff93`), `MatterPkg` (`db16f23`), `abhinavmusrif/modernguru` (inspected read-only)
 
-## Host Resources (Rechecked 2026-12-26 20:51 IST)
+## Host Resources (Rechecked 2026-12-27 06:53 IST)
 
-- **Disk**: `/` (`/dev/root`, `678G` total): **`582G` used / `96G` free (`86%`)** — storage blocker resolved.
+- **Disk**: `/` (`/dev/root`, `678G` total): **`589G` used / `89G` free (`87%`)** — storage blocker resolved (includes `338M` downloaded PLE `checks` tasks).
 - **CPU / RAM / Swap**: `8` CPUs; `30Gi` RAM (`25Gi` used / **`5.0Gi` available**); swap `4.0Gi` / `4.0Gi` full. Keep PLE evaluation concurrency at `--trials 1` to avoid OOM.
 - **Docker**: `29.1.3` (`overlayfs`), `1.52GB` images (`510.1MB` reclaimable), `0` active containers.
-- **UV / Hugging Face Hub**: `uv 0.11.23`, `huggingface_hub 1.33.0` available inside `ple/` `uv run`.
+- **Hugging Face & Kaggle CLI**: `HF_TOKEN` (`ple-dev-readonly`, saved encrypted in Megas Credentials & `0o600` locally) verified; **12/12 pure `checks` dev tasks downloaded** (`a10b6d1b56534e2b029615b9df903e13d0a20ad7`, `338M`, `814` files). `kaggle` CLI `2.2.5` authenticated as `build4mbottom` (`ACCESS_TOKEN`, `0o600`).
 
 ---
 
@@ -46,42 +46,29 @@ Read-Only Upstream References: `megasmoves` (`a4c229a534025d31bcbad00fdab0e377a1
 
 ### A. Megas Moves Physical (`/home/devone/Projects/megas-moves-physical`)
 
-- Added `stream_options` HTTP `400` adaptive fallback in `megas/models/provider.py` (for `openai-compatible/` servers like Groq/llama.cpp/vLLM) + resilience test assertion.
-- Prior commit `720269e020d8c509b416a25089b77c011009e762` verified in **real Docker**:
-  - `kit check /home/devone/Projects/megas-moves-physical --no-smoke --cancel-test` (local stub proxy) -> **`KIT_CHECK_EXIT=0`**: `[PASS] submission.yaml`, `[PASS] files: 89 files`, `[PASS] build: bundle 122 MiB, built in 76 s; image plebench-serve:deff31d08257579d`, `[PASS] model` (stub), `[PASS] listen: websocket accepted 2 s after start`, `[PASS] cancel: done within 10 s of the cancel`, `[WARN] artifacts: no artifacts/ yet`.
-- `megas-moves-physical` `pytest`, `check_upstream_drift.py`, `measure_resources.py`, `kit validate`, `crlf_scripts`, and `key_lines` re-verified after the `stream_options` edit (see latest commit check output).
+- **2026-12-27 general-purpose harness upgrades** (grounded in real PLE workspace inspection, zero task-specific hardcoding):
+  - `megas/context/fabric.py`: added `doc_status` (`unclassified | governing | superseded | other_asset`), `superseded_by`, `asset_scope`, `mark_document_status()`, and `governing_documents()`. Fixed context starvation in `select_context()` via per-document excerpt capping — real `wind-diaphragm-shear` retrieval jumped from **`1` to `6/6` diverse documents** (`EOR-NDDC-A2-S01_Structural_Design_Criteria_Rev2.pdf`, `UFC_3-301-01`, `IFC`, `task.md`, `WT-2026-07`, and `Rev0_SUPERSEDED`) inside `4800` chars.
+  - `megas/verification/engine.py`: added `verify_citation_register()` checking document existence, `superseded`/`other_asset` rejection, indexed clause presence, and precision threshold (`>= 0.60`).
+  - `megas/execution/roles.py`: added early-complete deliverable checkpointing and revision-hygiene guidance across `project_analyst`, `execution_specialist`, and `verification_engineer`.
+  - Added `tests/unit/test_revision_governance.py` (`45 passed in 5.64s`, drift `14/14 match`).
+- Prior `megas/models/provider.py` `stream_options` HTTP `400` adaptive fallback retained (`45 passed`).
+- Real Docker `kit check --no-smoke --cancel-test` passed on `720269e020d8c509b416a25089b77c011009e762` (local stub proxy) -> **`KIT_CHECK_EXIT=0`**, `89 files`, `122 MiB`, `76 s`, `listen: 2 s`, `cancel: within 10 s`, `[WARN] artifacts: no artifacts/ yet`.
 
 ### B. Amretra Simulation (`/home/devone/Documents/ChatGPT/devnetsim`)
 
-- Added **4 new solvers** (total **`17` local CPU solvers** in `amretra_sim/api.py`, `16` components in `COMPONENT_CATALOG`):
-  1. `rc_lowpass_bode` (`validated_solver`): exact analytical Bode magnitude/phase & `-3.0103 dB` / `-45°` cutoff (`159.154943 Hz` for `1 kΩ`, `1 µF`).
-  2. `mosfet_level1_dc` (`empirical`): Shichman-Hodges Level-1 NMOS cutoff/triode/saturation (explicitly NOT foundry BSIM/PDK).
-  3. `cmos_inverter_vtc` (`empirical`): piecewise Level-1 CMOS inverter VTC, switching threshold `V_M = 1.65 V` (symmetric `3.3 V`), noise margins `NM_L`/`NM_H`.
-  4. `edu_stdcell_layout` (`visual`): abstract λ-grid cell placement & Manhattan HPWL estimator (`foundry_ready: false`, NOT GDSII/DRC/LVS).
-- Added **4th DevNetSim GUI page: `Engineering lab`** (`devnetsim/lab_page.py`, wired into `devnetsim/window.py`), preserving existing dark-mint design system. Visually inspected via offscreen Qt screenshot (`devnetsim_engineering_lab_v2.png`); caught and fixed two UI bugs (programmatic preset combobox text desync and clipped catalog row height).
-- Prior fix verified: `amretra_sim/mcp_server.py` catches `(KeyError, TypeError, ValueError)` -> MCP `isError: true` and handles malformed JSON with `-32700`.
-- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -q` -> **`Ran 10 tests in 0.158s — OK`**.
+- Expanded to **`18` local CPU solvers** (`amretra_sim/api.py`, `16` components in `COMPONENT_CATALOG`): added `alu_4bit` (`educational_behavioral_rtl` 4-bit ALU + register-file step) and `amretra_sim/electrical/browser_lab_export.py` (standalone zero-AI HTML/JS interactive EE lab with SVG RC waveform, DC divider, and logic truth table).
+- `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -q` -> **`Ran 10 tests in 0.522s — OK`** (includes headless Qt `Engineering lab` UI test).
 
 ### C. Six Private Independent Regressions (`/home/devone/Projects/megas-physical-private-regressions`)
 
-`run_all.py` -> **`6 / 6 regression_passed: true`**:
+- `run_all.py` -> **`6 / 6 regression_passed: true`** (Regression 6 now also checks `alu_4bit` and standalone browser lab HTML export).
 
-| # | Scenario | Driver | Key Verified Metrics |
-|---|---|---|---|
-| 1 | `datacenter` | `scripted_deterministic_workflow` | Verifier intentionally `failed` on injected `it_load_kw` conflict; real `devnetsim.simulation.Cell` passed |
-| 2 | `construction` | `scripted_deterministic_workflow` | Verifier intentionally `failed` on injected `live_load_psf` conflict; missing geotech inputs marked `uncertain` |
-| 3 | `mining` | `scripted_deterministic_workflow` | Verifier `passed`; civilian material handling, overweight refused, water balance closed |
-| 4 | `food_delivery` | `deterministic_baseline_simulation` | Abstract airspace (`real_aircraft_connected: false`): nominal 12 orders `100%` (`462.21 s`), 2× surge `100%` (`1739.91 s`, queue `91`), 15 m/s wind grounded `100%` (`1630.28 s`), `0` violations |
-| 5 | `multiscale_cleaning` | `deterministic_baseline_simulation` | `6/7` cells (`85.71%`), `16.68%` remaining contamination, `micro_crevice` inaccessible, `4.7 Wh`, `17.8 s`, damage `0.07`, deterministic repeatability `true` (speculative nanorobotics excluded) |
-| 6 | `modernguru_engineering_lab` | `deterministic_shared_solver_verification` | `requires_paid_ai: false`; DC divider `6.0 V`, RC transient max err `0.000383 V`, diode/op-amp/BJT, logic/counter, RTL (`2` cycles), coupled DC motor SS rel err `0.004768`, **Bode `159.154943 Hz`, CMOS `V_M = 1.65 V`, std-cell `HPWL = 20.0 λ` (`foundry_ready: false`)**, VirtualMCU loop, short fault detected, `.amretrasim.json` + `modernguru.simulation-payload/1` passed |
+### D. Kaggle Dual-T4 GPU Execution Status (`build4mbottom`)
 
-### D. Portable Kaggle Dual-T4 GPU & RL Notebook Kit (`kaggle_gpu_rl/`)
-
-- Generated & AST-validated (`build_notebooks.py`):
-  - `amretra_dual_t4_physics_bench.ipynb` (`6.7K`): device probe (VRAM, CUDA, separate memory spaces), CPU FP32 vs GPU FP32 vs GPU FP16 accuracy & throughput across `1024 / 16384 / 65536` envs, sharded Dual-T4 (`cuda:0 + cuda:1`, `131,072` envs), SHA-256 stamped JSON output.
-  - `amretra_rl_generalization_t4.ipynb` (`8.8K`): BFS optimal baseline vs goal-conditioned MLP DQN with interrupt-safe checkpoint save/resume (`rl_dqn_ckpt.pt`), evaluated across 50 disjoint unseen obstacle layouts, reporting all 6 categories.
-- Account `Build4mBottom` verified on Kaggle as **Phone + Persona identity verified** (existing notebook `Megas Moves GPU Provider Probe` present in Edited). Notebooks NOT yet executed on live T4×2 (Kaggle CLI OAuth not signed in; hidden editor iframe unverified in background tab).
-- Local CPU baseline (`bench_cpu_vs_gpu.py`): `cpu_stdlib_fp64`, `2048 × 100` = `8,704,977.8` env-steps/s (`torch_available: false`, `cuda_available: false`).
+- Both private, internet-off notebooks pushed via Kaggle CLI with `--accelerator NvidiaTeslaT4 -t 900`:
+  - `build4mbottom/amretra-dual-t4-physics-bench` — confirmed `GPU T4 x2`, status **`KernelWorkerStatus.QUEUED`**.
+  - `build4mbottom/amretra-rl-generalization-t4` — `GPU T4 x2`, status **`KernelWorkerStatus.QUEUED`**.
+- Results will be pulled and analyzed once Kaggle allocates GPU workers.
 
 ---
 

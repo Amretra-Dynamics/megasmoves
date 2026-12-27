@@ -113,6 +113,88 @@ def verify_cross_discipline_consistency(conflicts: Sequence[dict[str, Any]]) -> 
     )
 
 
+def verify_citation_register(
+    rows: Sequence[dict[str, Any]],
+    context_store: Any,
+    *,
+    min_precision: float = 0.60,
+    max_rows: int = 150,
+    hard_constraint: bool = True,
+) -> VerificationCheck:
+    """Audit a requirement/constraint citation register for revision hygiene and precision.
+
+    Detects citations to missing documents, superseded revisions, other-asset studies,
+    and missing clause tokens (when the cited document text is indexed).
+    """
+    judged = list(rows)[:max_rows]
+    if not judged:
+        return VerificationCheck(
+            "register:citations",
+            "requirements",
+            "failed",
+            "Citation register is empty (0 rows).",
+            hard_constraint,
+            f">= {min_precision:.2f}",
+            0.0,
+        )
+    inventory = getattr(context_store, "inventory", {})
+    documents = getattr(context_store, "documents", {})
+    wrong: list[str] = []
+    unverified = 0
+    for idx, row in enumerate(judged, start=1):
+        doc_ref = str(row.get("document", "")).strip()
+        clause = str(row.get("clause", "")).strip()
+        if not doc_ref or doc_ref not in inventory:
+            wrong.append(f"row {idx}: missing doc {doc_ref!r}")
+            continue
+        meta = inventory[doc_ref]
+        if getattr(meta, "doc_status", "unclassified") == "superseded":
+            wrong.append(f"row {idx}: superseded doc {doc_ref!r}")
+            continue
+        if getattr(meta, "doc_status", "unclassified") == "other_asset":
+            wrong.append(f"row {idx}: other-asset doc {doc_ref!r}")
+            continue
+        doc_obj = documents.get(doc_ref)
+        if doc_obj is None:
+            unverified += 1
+        elif clause and clause.lower() not in doc_obj.content.lower():
+            wrong.append(f"row {idx}: clause {clause!r} not found in {doc_ref!r}")
+
+    claimed = len(judged)
+    precision = 1.0 - (len(wrong) / claimed)
+    if precision < min_precision or wrong:
+        status = "failed" if precision < min_precision else ("uncertain" if unverified else "failed")
+        detail = "; ".join(wrong[:6])
+        return VerificationCheck(
+            "register:citations",
+            "requirements",
+            status,
+            f"Citation register precision {precision:.3f} ({len(wrong)} wrong / {claimed} claimed, min {min_precision:.2f}): {detail}",
+            hard_constraint,
+            min_precision,
+            round(precision, 4),
+        )
+    if unverified:
+        return VerificationCheck(
+            "register:citations",
+            "requirements",
+            "uncertain",
+            f"No wrong citations found, but {unverified}/{claimed} row(s) reference unindexed document text.",
+            hard_constraint,
+            min_precision,
+            round(precision, 4),
+        )
+    return VerificationCheck(
+        "register:citations",
+        "requirements",
+        "passed",
+        f"All {claimed} citation row(s) match governing indexed documents and clauses (precision 1.000).",
+        hard_constraint,
+        min_precision,
+        1.0,
+    )
+
+
 def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[str] = ()) -> list[VerificationCheck]:
     """Inspect deliverable bytes according to format and verify structural/formula integrity."""
     checks: list[VerificationCheck] = []
