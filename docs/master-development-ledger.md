@@ -36,8 +36,8 @@ Read-Only Upstream References: `megasmoves` (`a4c229a534025d31bcbad00fdab0e377a1
 | **1. Deterministic correctness** | **Verified** | `megas-moves-physical`: `46 passed`; `amretra_sim` + `devnetsim` (incl. headless Qt UI): `11/11 OK in 0.562s`; analytical checks in Regression 6 (`dc_mna`, RC/RL/AC, Bode, MOSFET, CMOS, RTL, ALU, motor, thermal 1-node & 2-node) |
 | **2. Agent-assisted execution** | **Tested (dev only)** | Edits, tests, audits, and UI screenshot verification executed by Antigravity — NOT counted as model-independent harness autonomy |
 | **3. Model-driven harness execution** | **Blocked** | `0` live LLM PLE task runs completed (`artifacts/` missing). Docker `kit check` `model` stage used a **local HTTP stub proxy**, NOT genuine inference |
-| **4. Learned physical policy performance** | **Verified (T4 Round 1)** | Tabular Q-learning (`350` eps) matched BFS `10` steps on train map. Real Kaggle `Tesla T4` neural DQN (`600` eps, `55.74 s`, `rl_dqn_ckpt.pt` `358 KiB`) trained end-to-end; v2 (Double-DQN + local-adj + GPU replay) queued |
-| **5. Generalization** | **Measured (honest partial)** | Unseen obstacle maps: tabular Q-learning `0%` zero-shot (`40` steps, `35` collisions); flat-MLP DQN v1 **`15/50` (`30.0%`)** on disjoint seed `999` (`mean_step_gap_vs_bfs = 0.0` when solved, `362` wall collisions safely blocked) |
+| **4. Learned physical policy performance** | **Verified (T4 v1 & v2)** | Tabular Q-learning (`350` eps) matched BFS `10` steps on train map. Real Kaggle `Tesla T4` DQN v1 (`600` eps, `55.74 s`, `358 KiB`) and Double-DQN v2 (`2,400` eps, `66.21 s`, `30.36 MiB` VRAM, `367 KiB`, reload `max_diff=0.0`) verified |
+| **5. Generalization** | **Measured (discrete 6×6)** | Disjoint 50 unseen 4-obstacle maps (`seed 999`): tabular `0%`, flat-MLP DQN v1 **`15/50` (`30.0%`)**, Double-DQN v2 w/ local-adj + shaping **`50/50` (`100.0%`, `0.0` step gap vs BFS, `0` collisions raw & masked)**. *(Small discrete grid — harder U-trap / continuous kinematics remain future work)* |
 | **6. Safety & recovery** | **Verified (simulated)** | Fail-closed `SafetyGuard` + latching e-stop, `EquipmentEnvelope`, `OperationRecoveryManager`, independent frame/clock/freshness outcome verification, SHA-256 hash-chained `TraceRecorder`/`replay_trace`, `PHYSICAL_EXECUTION_ENABLED = False` |
 
 ---
@@ -67,17 +67,17 @@ Read-Only Upstream References: `megasmoves` (`a4c229a534025d31bcbad00fdab0e377a1
 
 - `run_all.py` -> **`6 / 6 regression_passed: true`** (Regression 6 checks `alu_4bit`, browser lab HTML export, and `coupled_thermal_2node`; `datacenter` & `construction` intentionally emit `verifier_overall_status: "failed"` because seeded conflicts/missing geotech inputs are caught).
 
-### D. Kaggle Dual-T4 GPU Execution Status (`build4mbottom`, `0.03h / 30.00h` used)
+### D. Kaggle Dual-T4 GPU Execution Status (`build4mbottom`, `0.07h / 30.00h` cumulative used)
 
-- **Round 1 `COMPLETE` (real `2× Tesla T4`, `14,911.7 MiB` each isolated, `torch 2.11.0+cu130`, `CUDA 13.0`)**:
-  - `amretra-dual-t4-physics-bench` (`sha256_body: c04158df6da92515...`, verified):
-    - `1,024 × 200`: CPU FP32 `0.0259 s` (`7.92M/s`) vs GPU FP32 `0.1044 s` (`1.96M/s`, `max_err=0.0`, **`gpu_recommended: false`**) vs FP16 `max_err=0.0397 m`.
-    - `16,384 × 200`: CPU FP32 `0.0242 s` (`135.3M/s`) vs GPU FP32 `0.0224 s` (`146.3M/s`, `max_err=0.0`, `1.08×`).
-    - `65,536 × 200`: CPU FP32 `0.0538 s` (`243.8M/s`) vs GPU FP32 `0.0232 s` (**`564.3M` env-steps/s**, `max_err=0.0`, **`2.31×`**) vs FP16 `0.0232 s` (`max_err=0.0397 m`, strictly worse precision with zero speedup).
-    - Dual-T4 sharded `131,072 × 400`: `cuda:0` `0.0727 s` / `cuda:1` `0.0592 s` (exact `mean_y = 0.240442` parity); `wall_s = 0.2614 s` skewed by un-warmed CUDA init.
-  - `amretra-rl-generalization-t4` (`600` eps, `55.74 s`, `rl_dqn_ckpt.pt` `358 KiB`): **`15/50` (`30.0%`)** disjoint unseen maps solved (`0.0` step gap vs BFS when solved, `362` wall collisions safely blocked).
-- **Round 2 (`Version #2`) pushed & `QUEUED`**: fixed CUDA warmup + `threading.Barrier` + batched 2-node thermal RC matrix + VRAM tracking, and upgraded RL to GPU-resident replay buffer + 4-neighbor obstacle sensing + potential-based Manhattan shaping + Double-DQN (`2,400` eps, raw vs safety-masked split, checkpoint reload parity).
-- **Account health check**: CPU dispatch probe `COMPLETE` in `7.1s` (`Python 3.13.18`, `4` CPUs); `GPU 29.97h/30.00h` & `TPU 20.00h/20.00h` remaining (`refreshAt 2027-01-02`).
+- **Round 1 & Round 2 BOTH `COMPLETE` (real `2× Tesla T4`, `14,911.7 MiB` each isolated, `torch 2.11.0+cu130`, `CUDA 13.0`)**:
+  - `amretra-dual-t4-physics-bench` v2 (`amretra.gpu-bench/3`, `sha256_body: 195911af6154b96f...`, verified):
+    - **Drop-contact 1D (`200` steps)**: `1,024` envs CPU `0.0115 s` vs GPU `0.0406 s` (**`0.28×` — stay on CPU**); `16,384` `1.12×`; `65,536` `2.24×`; **`262,144` envs** CPU `0.1631 s` (`321.4M/s`) vs **`cuda:0` FP32 `0.0209 s` (`2.51B` env-steps/s, `max_err=0.0`, `7.81×`)** vs FP16 `max_err=0.0397 m`.
+    - **Coupled 2-node thermal RC CN (`600` steps)**: `1,024` envs **`0.47×` (stay on CPU)**; `65,536` envs **`1.53×`** FP32 (`ss_err_t1=0.00029 °C`); **`cuda:0` FP16 stalled `2.275 °C` off analytical steady state (`fp16_safe: false`)** with zero speedup — **keep FP32 for contact & thermal physics**.
+    - **Warmed Dual-T4 sharded (`131,072 × 400`)**: wall clock improved **`0.2614 s` (v1) → `0.1145 s` (v2, `458.1M/s`, `2.28×` speedup)**, exact `mean_y = 0.240442` parity, peak VRAM `7.5 MiB` / `1.88 MiB`.
+  - `amretra-rl-generalization-t4` (same 50 disjoint unseen 4-obstacle maps, `seed 999`):
+    - v1 flat-MLP DQN (`600` eps, `55.74 s`, `358 KiB`): **`15/50` (`30.0%`)**, `362` wall collisions blocked.
+    - **v2 Double-DQN + 4-neighbor sensing + Manhattan shaping + GPU replay (`2,400` eps, `66.21 s`, `30.36 MiB` VRAM, `367 KiB`)**: **`50/50` (`100.0%` raw & safety-masked)**, **`0.0` step gap vs BFS**, **`0` collisions**, checkpoint reload **`max_diff = 0.0`**. *(Small `6×6` discrete grid — harder U-trap / continuous kinematics remain future work.)*
+- **Account health check**: CPU dispatch probe `COMPLETE` in `7.1s` (`Python 3.13.18`, `4` CPUs); `GPU 29.93h/30.00h` & `TPU 20.00h/20.00h` remaining (`refreshAt 2027-01-02`).
 
 ---
 
@@ -92,7 +92,7 @@ Read-Only Upstream References: `megasmoves` (`a4c229a534025d31bcbad00fdab0e377a1
 ### Remaining Actions Blocking Genuine `artifacts/`
 
 1. **Choose a permitted zero-cost/open-weight or owner-authorized endpoint for Dockerized `eval/run.py --trials 1`** (starting on the 12 downloaded pure `checks` tasks); or run a separate self-contained offline open-weight model probe inside a Kaggle `GPU T4 x2` notebook (non-official research data, separate from Dockerized `eval/run.py`).
-2. **Pull Round 2 (`Version #2`) Kaggle `GPU T4 x2` outputs** once worker allocation completes (`amretra-dual-t4-physics-bench` & `amretra-rl-generalization-t4`).
+2. **Optional harder RL benchmark (`12×12` U-trap / continuous kinematics)** or **offline single-task open-weight LLM probe on Kaggle `GPU T4 x2`** (separate from Dockerized `eval/run.py`).
 3. **Confirm on Kaggle Discussion** whether `google-cloud/gemini-helium` (12th model in `40357c9`) is accepted for Stage 2 judging vs the 11 listed on Kaggle's table.
 4. **Rotate temporary tokens** (`ple-dev-readonly`, `amretra-gpu-research-cli`) after downloads/runs complete (browser tool output displayed them once).
 5. **After genuine `artifacts/` exist**: generate the 3 required Writeup figures + cover image, draft the `< 2,000`-word Writeup, run `kit check` + `kit artifacts`, and publish final 40-char SHA.
