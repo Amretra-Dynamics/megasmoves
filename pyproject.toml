@@ -23,6 +23,7 @@ dev = [
   "openpyxl>=3.1,<4",
   "python-docx>=1.1,<2",
   "pypdf>=4.0,<6",
+  "cryptography>=44,<50",
 ]
 
 [tool.setuptools.packages.find]

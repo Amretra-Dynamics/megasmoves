@@ -51,6 +51,7 @@ Read-Only Upstream References: `megasmoves` (`a4c229a534025d31bcbad00fdab0e377a1
   - `megas/verification/engine.py`: added `verify_citation_register()` checking document existence, `superseded`/`other_asset` rejection, indexed clause presence, and precision threshold (`>= 0.60`).
   - `megas/execution/roles.py`: added early-complete deliverable checkpointing and revision-hygiene guidance across `project_analyst`, `execution_specialist`, and `verification_engineer`.
   - Added `tests/unit/test_revision_governance.py` (`45 passed in 5.64s`, drift `14/14 match`).
+  - **AES-encrypted PDF defect caught & fixed**: cross-discipline stress test across `mv-conveyance-study`, `cooling-water-flush-plan`, `frame-extension-method`, and `data-center-site-model` (`158` files) caught `pypdf` failing on AES-encrypted `EP_1110-1-8_2021.pdf` (`DependencyError: cryptography>=3.1`). Pinned `cryptography==49.0.0` in `requirements.txt` and `pyproject.toml`; re-test extracted **`110,365` chars (`pdf_text`)** cleanly with `0` errors.
 - Prior `megas/models/provider.py` `stream_options` HTTP `400` adaptive fallback retained (`45 passed`).
 - Real Docker `kit check --no-smoke --cancel-test` passed on `720269e020d8c509b416a25089b77c011009e762` (local stub proxy) -> **`KIT_CHECK_EXIT=0`**, `89 files`, `122 MiB`, `76 s`, `listen: 2 s`, `cancel: within 10 s`, `[WARN] artifacts: no artifacts/ yet`.
 
