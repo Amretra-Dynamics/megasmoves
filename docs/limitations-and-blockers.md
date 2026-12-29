@@ -26,7 +26,7 @@ Updated: 2026-12-29. See [master-development-ledger.md](master-development-ledge
    - Optional path (no paid spending): supply a permitted zero-cost `MODEL_API_KEY` (or run an offline self-contained open-weight model experiment on Kaggle T4×2 against a single public dev task). No paid APIs were purchased or enabled.
 2. **Kaggle Dual-T4 GPU Suites & Writeup finalization**
    - `kaggle` CLI `2.2.5` is authenticated (`ACCESS_TOKEN`). **Round 1 & Round 2 BOTH `COMPLETE`** on real `2× Tesla T4` (`0.07h / 30.00h` cumulative GPU used; `2.51B` env-steps/s FP32 at `262,144`, `7.81×` speedup; thermal RC FP16 rejected at `2.275 °C` err; Double-DQN v2 **`50/50` (`100.0%`)** unseen 6×6 maps vs `30.0%` v1 / `0%` tabular, reload `max_diff=0.0`).
-   - Live Kaggle Overview requires a Writeup (`< 2,000` words, 5 rubric criteria — all 100 pts captured), cover image, 3 figures, 40-char SHA, `artifacts/`, `kit check`, and `kit artifacts`. Confirm on Kaggle Discussion whether `google-cloud/gemini-helium` (12th model in `40357c9`) is accepted for Stage 2 judging vs the 11 listed on Kaggle's table.
+   - Live Kaggle Overview requires a Writeup (`< 2,000` words, 5 rubric criteria — all 100 pts captured), cover image, 3 figures, 40-char SHA, `artifacts/`, `kit check`, and `kit artifacts`. `google-cloud/gemini-helium` is already registered in `google-research/ple` HEAD (`40357c9`) and passes `kit validate`.
 
 ## Known Technical Limitations
 

@@ -14,7 +14,7 @@ Checked live on **2026-12-23 / 2026-12-26** on Kaggle:
 
 1. `AGENTS.md` is preserved verbatim from `https://ple-bench.com/agents.md`.
 2. `megas/models/provider.py` supports **all 12** `google-cloud/*` models cleanly with zero code changes.
-3. Because the Kaggle Overview/Evaluation table lists **11** models while `google-research/ple` HEAD (`40357c9`, Dec 21) added the 12th (`gemini-helium`), confirm on Kaggle Discussion before final submission whether `google-cloud/gemini-helium` is accepted for Stage 2 judging — and compare models empirically using zero-cost/authorized endpoints first (Kaggle Evaluation explicitly allows any self-hosted open-weight or personal API model for generating dev `artifacts/`).
+3. `google-research/ple` HEAD (`40357c9`, Dec 21) includes `google-cloud/gemini-helium` as the 12th official model in `kit/models.py` and `kit/model_proxy/config.yaml`, and `kit validate` accepts it cleanly. Compare eligible models empirically when an authorized endpoint is available (Kaggle Evaluation explicitly allows any self-hosted open-weight or personal API model for generating dev `artifacts/`).
 4. `google-cloud/gemini-helium` in `submission.yaml` is **provisional** — it has NOT yet been benchmarked or selected as strongest.
 
 ## Live Stage 1 Writeup Rubric (Captured 2026-12-26)
