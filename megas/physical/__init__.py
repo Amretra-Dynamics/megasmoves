@@ -16,9 +16,11 @@ from megas.physical.contracts import (
     SafetyInvariant,
     SensorSynchronizer,
     TraceRecorder,
+    admit_and_check_action,
     check_equipment_constraints,
     detect_faults,
     replay_trace,
+    validate_observation_units,
     verify_physical_outcome,
 )
 
@@ -36,8 +38,10 @@ __all__ = [
     "SafetyInvariant",
     "SensorSynchronizer",
     "TraceRecorder",
+    "admit_and_check_action",
     "check_equipment_constraints",
     "detect_faults",
     "replay_trace",
+    "validate_observation_units",
     "verify_physical_outcome",
 ]

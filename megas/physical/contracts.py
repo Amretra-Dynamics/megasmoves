@@ -28,6 +28,16 @@ def _sha256(obj: Any) -> str:
     return hashlib.sha256(_canonical(obj).encode("utf-8")).hexdigest()
 
 
+def _has_non_finite(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, Mapping):
+        return any(_has_non_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_non_finite(v) for v in obj)
+    return False
+
+
 # ---------------------------------------------------------------------------
 # 1. Robot-independent observations & 2. Sensor data synchronization
 # ---------------------------------------------------------------------------
@@ -49,22 +59,38 @@ class PhysicalObservation:
     run_id: str = ""
 
     def __post_init__(self) -> None:
-        if not self.sensor_id or not self.frame_id or not self.clock_id:
-            raise ValueError("sensor_id, frame_id, and clock_id are required")
+        if not self.sensor_id or not self.frame_id or not self.clock_id or not self.kind:
+            raise ValueError("sensor_id, frame_id, clock_id, and kind are required")
         if not math.isfinite(self.timestamp_s) or self.timestamp_s < 0:
             raise ValueError("timestamp_s must be finite and non-negative")
         if not math.isfinite(self.uncertainty_s) or self.uncertainty_s < 0:
             raise ValueError("uncertainty_s must be finite and non-negative")
+        if not isinstance(self.values, dict) or _has_non_finite(self.values):
+            raise ValueError("values must be a dict containing only finite numbers")
         if self.source_mode not in ("simulated", "fixture", "hardware_disabled"):
             raise ValueError(f"Unsupported observation source_mode: {self.source_mode!r}")
+
+
+def validate_observation_units(observation: PhysicalObservation, expected_unit: str) -> dict[str, Any]:
+    """Check dimensional compatibility between an observation's unit and `expected_unit`."""
+    from engineering.common.units import check_dimensional_match
+
+    if not expected_unit:
+        return {"compatible": True, "reason": "No expected unit specified", "status": "not_applicable"}
+    if not observation.unit:
+        return {"compatible": False, "reason": f"Observation {observation.sensor_id!r} missing unit (expected {expected_unit!r})", "status": "uncertain"}
+    res = check_dimensional_match(observation.unit, expected_unit)
+    return {**res, "status": "passed" if res["compatible"] else "failed"}
 
 
 class SensorSynchronizer:
     """Aligns multi-sensor observations strictly by clock domain, max skew, and age."""
 
     def __init__(self, *, clock_id: str, max_skew_s: float = 0.25, max_age_s: float = 2.0):
-        if max_skew_s < 0 or max_age_s < 0:
-            raise ValueError("max_skew_s and max_age_s must be non-negative")
+        if not clock_id:
+            raise ValueError("clock_id is required")
+        if not math.isfinite(max_skew_s) or max_skew_s < 0 or not math.isfinite(max_age_s) or max_age_s < 0:
+            raise ValueError("max_skew_s and max_age_s must be finite and non-negative")
         self.clock_id = clock_id
         self.max_skew_s = max_skew_s
         self.max_age_s = max_age_s
@@ -80,6 +106,8 @@ class SensorSynchronizer:
         return {"accepted": True, "status": "ok", "sensor_id": obs.sensor_id}
 
     def snapshot(self, required_sensors: Sequence[str], *, now_s: float) -> dict[str, Any]:
+        if not math.isfinite(now_s) or now_s < 0:
+            raise ValueError("now_s must be finite and non-negative")
         missing = [sid for sid in required_sensors if sid not in self._latest]
         if missing:
             return {"status": "uncertain", "reason": "missing_sensors", "missing": missing, "observations": {}}
@@ -230,6 +258,36 @@ class PhysicalActionExecution:
             "evidence": dict(evidence or {}),
         })
 
+    def cancel(self, reason: str = "cancelled") -> dict[str, Any]:
+        """Cancel safely: pre-dispatch -> CANCELLED; post-dispatch -> INTERRUPTED (re-observe required)."""
+        if self.state in (ActionState.VERIFIED, ActionState.FAILED, ActionState.CANCELLED):
+            return {"status": "terminal", "state": self.state.value, "reobserve_required": False}
+        if self.dispatched_once:
+            if self.state != ActionState.INTERRUPTED:
+                self.transition(ActionState.INTERRUPTED, reason=reason, evidence={"reobserve_required": True})
+            return {"status": "interrupted", "state": self.state.value, "reobserve_required": True}
+        self.transition(ActionState.CANCELLED, reason=reason)
+        return {"status": "cancelled", "state": self.state.value, "reobserve_required": False}
+
+    def check_timeout(self, elapsed_s: float) -> FaultEvent | None:
+        """Mark dispatched action INTERRUPTED when `elapsed_s > max_duration_s`."""
+        if not math.isfinite(elapsed_s) or elapsed_s < 0:
+            raise ValueError("elapsed_s must be finite and non-negative")
+        if elapsed_s <= self.request.max_duration_s:
+            return None
+        ev = FaultEvent(
+            f"flt_to_{self.request.request_id}",
+            "timeout",
+            "critical",
+            f"Action {self.request.request_id} elapsed {elapsed_s:.2f}s > {self.request.max_duration_s:.2f}s",
+            "Hold safe state and re-observe before any retry",
+        )
+        if self.state in (ActionState.DISPATCHED, ActionState.OBSERVING):
+            self.transition(ActionState.INTERRUPTED, reason=ev.message, evidence={"fault_id": ev.fault_id})
+        elif self.state in (ActionState.REQUESTED, ActionState.ADMITTED, ActionState.SAFETY_CHECKED):
+            self.transition(ActionState.CANCELLED, reason=ev.message, evidence={"fault_id": ev.fault_id})
+        return ev
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "request": asdict(self.request),
@@ -360,6 +418,60 @@ class SafetyGuard:
         }
 
 
+def admit_and_check_action(
+    request: PhysicalActionRequest,
+    *,
+    registry: PhysicalCapabilityRegistry,
+    synchronizer: SensorSynchronizer | None = None,
+    required_sensors: Sequence[str] = (),
+    now_s: float = 0.0,
+    envelope: EquipmentEnvelope | None = None,
+    equipment_metrics: Mapping[str, Any] | None = None,
+    guard: SafetyGuard | None = None,
+    guard_state: Mapping[str, Any] | None = None,
+) -> tuple[PhysicalActionExecution, dict[str, Any]]:
+    """Fail-closed admission gate chaining capability, sync, equipment, and safety checks."""
+    ex = PhysicalActionExecution(request)
+    cap_res = registry.require([request.capability_id])
+    if cap_res["status"] != "ready":
+        ex.transition(ActionState.FAILED, reason=f"missing capability {cap_res['missing']}", evidence=cap_res)
+        return ex, {"allowed": False, "stage": "capability", "status": "blocked", "detail": cap_res}
+    ex.transition(ActionState.ADMITTED, reason="capability_ready", evidence={"capability_id": request.capability_id})
+
+    sync_res = None
+    if synchronizer is not None and required_sensors:
+        sync_res = synchronizer.snapshot(required_sensors, now_s=now_s)
+        if sync_res["status"] != "synchronized":
+            ex.transition(ActionState.CANCELLED, reason=f"sensor_sync:{sync_res['status']}", evidence=sync_res)
+            return ex, {"allowed": False, "stage": "sensor_sync", "status": sync_res["status"], "detail": sync_res}
+
+    eq_res = None
+    if envelope is not None:
+        eq_res = check_equipment_constraints(envelope, **(dict(equipment_metrics or {})))
+        if eq_res["status"] != "passed":
+            ex.transition(ActionState.CANCELLED, reason=f"equipment:{eq_res['status']}", evidence=eq_res)
+            return ex, {"allowed": False, "stage": "equipment", "status": eq_res["status"], "detail": eq_res}
+
+    safety_res = None
+    if guard is not None:
+        safety_res = guard.evaluate(guard_state or {})
+        if not safety_res["allowed"]:
+            ex.transition(ActionState.CANCELLED, reason=f"safety:{safety_res['status']}", evidence=safety_res)
+            return ex, {"allowed": False, "stage": "safety", "status": safety_res["status"], "detail": safety_res}
+
+    ex.transition(ActionState.SAFETY_CHECKED, reason="all_gates_passed")
+    return ex, {
+        "allowed": True,
+        "stage": "safety_checked",
+        "status": "passed",
+        "hardware_execution_enabled": PHYSICAL_EXECUTION_ENABLED,
+        "capability": cap_res,
+        "sensor_sync": sync_res,
+        "equipment": eq_res,
+        "safety": safety_res,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 8. Failure detection & 9. Interrupted-operation recovery
 # ---------------------------------------------------------------------------
@@ -470,11 +582,13 @@ def verify_physical_outcome(
         return {"status": "uncertain", "reason": "Observation outside freshness or operation-time bounds"}
     if observation.values.get("target_id") not in (None, target_id):
         return {"status": "uncertain", "reason": "Observation refers to a different target_id"}
-    mismatches = {
-        k: {"expected": v, "actual": observation.values.get(k)}
-        for k, v in expected_state.items()
-        if observation.values.get(k) != v
-    }
+    mismatches = {}
+    for k, expected_v in expected_state.items():
+        actual_v = observation.values.get(k)
+        if _has_non_finite(expected_v) or _has_non_finite(actual_v):
+            return {"status": "failed", "reason": f"Non-finite value for field {k!r}"}
+        if isinstance(expected_v, bool) != isinstance(actual_v, bool) or actual_v != expected_v:
+            mismatches[k] = {"expected": expected_v, "actual": actual_v}
     if mismatches:
         return {"status": "failed", "reason": "Observed state disagrees with expected outcome", "mismatches": mismatches}
     return {
@@ -533,12 +647,16 @@ def replay_trace(
     initial_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate hash chain integrity and deterministically replay events through `reducer`."""
-    if trace.get("schema") != "megas.physical-trace/1":
+    if not isinstance(trace, dict) or trace.get("schema") != "megas.physical-trace/1":
         return {"status": "failed", "reason": "Unsupported trace schema"}
     prev = "0" * 64
     state = dict(initial_state or {})
-    events = trace.get("events") or []
+    events = trace.get("events")
+    if not isinstance(events, list):
+        return {"status": "failed", "reason": "Trace events must be a list"}
     for idx, ev in enumerate(events, start=1):
+        if not isinstance(ev, dict) or _has_non_finite(ev.get("payload")):
+            return {"status": "failed", "reason": f"Malformed event at index {idx}"}
         body = {k: ev[k] for k in ("seq", "event_type", "time_s", "payload", "prev_hash") if k in ev}
         if body.get("seq") != idx or body.get("prev_hash") != prev or _sha256(body) != ev.get("hash"):
             return {"status": "failed", "reason": f"Trace integrity failure at event {idx}"}

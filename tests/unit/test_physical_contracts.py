@@ -21,9 +21,11 @@ from megas.physical import (
     SafetyInvariant,
     SensorSynchronizer,
     TraceRecorder,
+    admit_and_check_action,
     check_equipment_constraints,
     detect_faults,
     replay_trace,
+    validate_observation_units,
     verify_physical_outcome,
 )
 
@@ -114,3 +116,89 @@ def test_faults_independent_outcome_replay_and_os_v11() -> None:
     assert manifest["schema"] == "amretra.os-contract/1.1"
     assert manifest["hardware_execution_enabled"] is False
     assert "safety_conditions" in manifest["surfaces"]
+
+
+def test_malformed_observations_units_admission_cancel_timeout_and_verifier_edges() -> None:
+    # Malformed observations rejected fail-closed
+    with pytest.raises(ValueError):
+        PhysicalObservation("s1", "world", "clk", 1.0, "", {"x": 1.0})
+    with pytest.raises(ValueError):
+        PhysicalObservation("s1", "world", "clk", -0.1, "temp", {"c": 20.0})
+    with pytest.raises(ValueError):
+        PhysicalObservation("s1", "world", "clk", 1.0, "temp", {"nested": [float("nan")]})
+    with pytest.raises(ValueError):
+        SensorSynchronizer(clock_id="clk", max_skew_s=float("inf"))
+
+    # Unit validation
+    obs_m = PhysicalObservation("d1", "world", "clk", 1.0, "dist", {"val": 2.0}, unit="m")
+    obs_no_u = PhysicalObservation("d2", "world", "clk", 1.0, "dist", {"val": 2.0}, unit="")
+    assert validate_observation_units(obs_m, "mm")["status"] == "passed"
+    assert validate_observation_units(obs_m, "kg")["status"] == "failed"
+    assert validate_observation_units(obs_no_u, "m")["status"] == "uncertain"
+
+    # Full admission gate: capability -> sync -> equipment -> safety
+    reg = PhysicalCapabilityRegistry()
+    reg.register(CapabilityDescriptor("bot.move", "1.0.0", "actuator"))
+    sync = SensorSynchronizer(clock_id="clk", max_skew_s=0.2, max_age_s=1.0)
+    sync.ingest(PhysicalObservation("cam", "world", "clk", 10.0, "pose", {"x": 1}, run_id="r1"))
+    sync.ingest(PhysicalObservation("imu", "world", "clk", 10.1, "imu", {"ok": True}, run_id="r1"))
+    env = EquipmentEnvelope("bot1", max_payload_kg=20.0, max_speed_m_s=1.5, min_battery_pct=20.0, max_temp_c=55.0)
+    guard = SafetyGuard([SafetyInvariant("clear", "Path clear", lambda s: s.get("clear"))])
+
+    req_bad_cap = PhysicalActionRequest("a0", "r1", "missing.cap", "move", "obj", {})
+    ex0, g0 = admit_and_check_action(req_bad_cap, registry=reg)
+    assert g0["allowed"] is False and g0["stage"] == "capability" and ex0.state == ActionState.FAILED
+
+    req = PhysicalActionRequest("a1", "r1", "bot.move", "move", "obj", {"to": "b"}, max_duration_s=5.0)
+    ex_skew, g_skew = admit_and_check_action(req, registry=reg, synchronizer=sync, required_sensors=["cam", "imu"], now_s=12.5)
+    assert g_skew["allowed"] is False and g_skew["stage"] == "sensor_sync" and ex_skew.state == ActionState.CANCELLED
+
+    ex_eq, g_eq = admit_and_check_action(
+        req, registry=reg, synchronizer=sync, required_sensors=["cam", "imu"], now_s=10.2,
+        envelope=env, equipment_metrics={"payload_kg": 25.0, "speed_m_s": 1.0, "battery_pct": 80.0, "temp_c": 30.0},
+    )
+    assert g_eq["allowed"] is False and g_eq["stage"] == "equipment" and ex_eq.state == ActionState.CANCELLED
+
+    ex_safe, g_safe = admit_and_check_action(
+        req, registry=reg, synchronizer=sync, required_sensors=["cam", "imu"], now_s=10.2,
+        envelope=env, equipment_metrics={"payload_kg": 10.0, "speed_m_s": 1.0, "battery_pct": 80.0, "temp_c": 30.0},
+        guard=guard, guard_state={},
+    )
+    assert g_safe["allowed"] is False and g_safe["stage"] == "safety" and ex_safe.state == ActionState.CANCELLED
+
+    ex_ok, g_ok = admit_and_check_action(
+        req, registry=reg, synchronizer=sync, required_sensors=["cam", "imu"], now_s=10.2,
+        envelope=env, equipment_metrics={"payload_kg": 10.0, "speed_m_s": 1.0, "battery_pct": 80.0, "temp_c": 30.0},
+        guard=guard, guard_state={"clear": True},
+    )
+    assert g_ok["allowed"] is True and ex_ok.state == ActionState.SAFETY_CHECKED
+    # Pre-dispatch cancel vs post-dispatch timeout/cancel
+    assert ex_ok.cancel("user_abort")["status"] == "cancelled"
+
+    ex_disp, _ = admit_and_check_action(req, registry=reg)
+    ex_disp.transition(ActionState.DISPATCHED)
+    flt = ex_disp.check_timeout(8.0)
+    assert flt is not None and flt.category == "timeout" and ex_disp.state == ActionState.INTERRUPTED
+    assert ex_disp.cancel("late_cancel")["reobserve_required"] is True
+
+    # Verifier false-positive / false-negative guards
+    base_kw = dict(run_id="r1", target_id="b1", controller_source="ctrl", clock_id="clk", frame_id="world", started_at_s=1.0, now_s=5.5)
+    assert verify_physical_outcome(expected_state={"ok": True}, observation=PhysicalObservation("ext", "world", "clk", 5.0, "pose", {"target_id": "b1", "ok": 1}, run_id="r1"), **base_kw)["status"] == "failed"  # bool != int!
+    assert verify_physical_outcome(expected_state={"ok": True}, observation=PhysicalObservation("ext", "world", "clk", 5.0, "pose", {"target_id": "other", "ok": True}, run_id="r1"), **base_kw)["status"] == "uncertain"
+    assert verify_physical_outcome(expected_state={"ok": True}, observation=PhysicalObservation("ext", "other_frame", "clk", 5.0, "pose", {"target_id": "b1", "ok": True}, run_id="r1"), **base_kw)["status"] == "uncertain"
+    assert verify_physical_outcome(expected_state={"ok": True}, observation=PhysicalObservation("ext", "world", "clk", 0.5, "pose", {"target_id": "b1", "ok": True}, run_id="r1"), **base_kw)["status"] == "uncertain"  # pre-action
+    assert verify_physical_outcome(expected_state={"ok": True}, observation=PhysicalObservation("ext", "world", "clk", 6.0, "pose", {"target_id": "b1", "ok": True}, run_id="r1"), **base_kw)["status"] == "uncertain"  # future
+    assert verify_physical_outcome(expected_state={"x": float("nan")}, observation=PhysicalObservation("ext", "world", "clk", 5.0, "pose", {"target_id": "b1", "x": 1.0}, run_id="r1"), **base_kw)["status"] == "failed"
+
+    # Trace tampering & replay parity
+    tr = TraceRecorder("r1", seed=9)
+    tr.record("a", 1.0, {"v": 1})
+    tr.record("b", 2.0, {"v": 2})
+    bad_dup = tr.export()
+    bad_dup["events"].append(dict(bad_dup["events"][-1]))
+    assert replay_trace(bad_dup)["status"] == "failed"
+    bad_head = tr.export()
+    bad_head["head_hash"] = "f" * 64
+    assert replay_trace(bad_head)["status"] == "failed"
+    assert replay_trace({"schema": "bad/0", "events": []})["status"] == "failed"
+    assert replay_trace({"schema": "megas.physical-trace/1", "events": "not-a-list"})["status"] == "failed"

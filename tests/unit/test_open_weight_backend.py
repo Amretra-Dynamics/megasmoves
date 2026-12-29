@@ -118,3 +118,108 @@ def test_open_weight_provider_request_kwargs_and_streaming_mock() -> None:
     assert "reasoning_effort" not in captured
     assert provider.describe()["loopback_only"] is True
     assert provider.describe()["ple_stage2_eligible"] is False
+
+
+def test_open_weight_provider_real_loopback_http_resilience() -> None:
+    """Exercise real OpenAI AsyncOpenAI HTTP/SSE against an ephemeral 127.0.0.1 server."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+    from megas.models.provider import parse_tool_arguments
+
+    state = {"calls": 0, "mode": "ok"}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _check_auth(self) -> bool:
+            if self.headers.get("Authorization") != "Bearer sk-ephemeral-xyz":
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"unauthorized"}}')
+                return False
+            return True
+
+        def do_GET(self):
+            if self.path == "/v1/models" and self._check_auth():
+                body = b'{"object":"list","data":[{"id":"qwen3.8-27b","object":"model"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        def do_POST(self):
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req = json.loads(raw.decode("utf-8"))
+            state["calls"] += 1
+
+            if state["mode"] == "reject_stream_opts" and "stream_options" in req:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"stream_options is unsupported"}}')
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if state["mode"] == "truncated":
+                state["mode"] = "ok"
+                self.wfile.write(b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n')
+                return
+            if state["mode"] == "bad_tool_json":
+                chunks = [
+                    {"id": "1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "amretra_sim_run", "arguments": "{bad"}}]}, "finish_reason": None}]},
+                    {"id": "1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+                ]
+            else:
+                chunks = [
+                    {"id": "1", "choices": [{"index": 0, "delta": {"content": "ok-loopback"}, "finish_reason": None}]},
+                    {"id": "1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 12, "completion_tokens": 3}},
+                ]
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = OpenWeightBackendConfig(
+            model_id="Qwen/Qwen3.8-27B",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="sk-ephemeral-xyz",
+        )
+        p = OpenWeightProvider(cfg)
+        assert asyncio.run(p.health_check())["served_model_match"] is True
+
+        # Wrong Bearer token -> HTTP 401 -> runtime_backend
+        p_bad = OpenWeightProvider(OpenWeightBackendConfig("Qwen/Qwen3.8-27B", f"http://127.0.0.1:{port}/v1", "sk-wrong"))
+        h_bad = asyncio.run(p_bad.health_check())
+        assert h_bad["ok"] is False and h_bad["failure_class"] == "runtime_backend"
+
+        # Adaptive 400 stream_options fallback
+        state["mode"] = "reject_stream_opts"
+        rep1 = asyncio.run(p.complete([{"role": "user", "content": "hi"}], []))
+        assert rep1.text == "ok-loopback" and p.send_stream_options is False
+
+        # Truncated SSE stream retried cleanly
+        state["mode"] = "truncated"
+        rep2 = asyncio.run(p.complete([{"role": "user", "content": "hi"}], []))
+        assert rep2.text == "ok-loopback"
+
+        # Invalid tool JSON caught by parse_tool_arguments & classified as model
+        state["mode"] = "bad_tool_json"
+        rep3 = asyncio.run(p.complete([{"role": "user", "content": "tool"}], []))
+        parsed = parse_tool_arguments(rep3.calls[0])
+        assert isinstance(parsed, str) and parsed.startswith("error: invalid JSON")
+        assert classify_failure(invalid_tool_json=True) == "model"
+    finally:
+        srv.shutdown()
+        srv.server_close()

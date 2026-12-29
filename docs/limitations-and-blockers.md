@@ -1,6 +1,6 @@
 # Known Limitations and External Blockers
 
-Updated: 2026-12-27. See [master-development-ledger.md](master-development-ledger.md) and [progress-ledger.md](progress-ledger.md) for exact command evidence and verification taxonomy.
+Updated: 2026-12-29. See [master-development-ledger.md](master-development-ledger.md) and [progress-ledger.md](progress-ledger.md) for exact command evidence and verification taxonomy.
 
 ## Resolved Environment Items
 
