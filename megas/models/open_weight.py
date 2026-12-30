@@ -124,6 +124,24 @@ KNOWN_OPEN_WEIGHT_PROFILES: dict[str, OpenWeightModelProfile] = {
             "Block-128 FP8 either errors or dequantizes to ~106 GiB BF16, hitting the v5e-8 HBM ceiling."
         ),
     ),
+    "Qwen/Qwen2.5-7B-Instruct": OpenWeightModelProfile(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        served_model_name="qwen2.5-7b-instruct",
+        architecture="Qwen2ForCausalLM",
+        model_type="qwen2",
+        precision="fp16",
+        weights_gb=15.23,
+        weights_gib=14.18,
+        max_position_embeddings=32_768,
+        license="apache-2.0",
+        tool_call_parser="hermes",
+        reasoning_parser="none",
+        tpu_v5e_8_status="t4_dual_gpu_baseline",
+        tpu_v5e_8_notes=(
+            "Dual Tesla T4 (2x14.9 GiB Turing SM75, FP16 native, no BF16) baseline (~7.6 GB/GPU via "
+            "device_map='auto' or TP=2), leaving ~14 GiB VRAM for KV cache and activations."
+        ),
+    ),
 }
 
 

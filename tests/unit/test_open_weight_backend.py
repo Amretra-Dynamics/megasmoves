@@ -45,9 +45,13 @@ def test_known_profiles_and_ple_eligibility_boundaries() -> None:
     q38 = KNOWN_OPEN_WEIGHT_PROFILES["Qwen/Qwen3.8-27B"]
     q4_bf16 = KNOWN_OPEN_WEIGHT_PROFILES["Qwen/Qwen4-35B-A3B"]
     q4_fp8 = KNOWN_OPEN_WEIGHT_PROFILES["Qwen/Qwen4-35B-A3B-FP8"]
+    q25_7b = KNOWN_OPEN_WEIGHT_PROFILES["Qwen/Qwen2.5-7B-Instruct"]
     assert q38.ple_stage2_eligible is False
     assert q4_bf16.ple_stage2_eligible is False
     assert q4_fp8.ple_stage2_eligible is False
+    assert q25_7b.ple_stage2_eligible is False
+    assert q25_7b.precision == "fp16"
+    assert q25_7b.tpu_v5e_8_status == "t4_dual_gpu_baseline"
     assert q38.tpu_v5e_8_status == "verified_community_baseline"
     assert q4_fp8.tpu_v5e_8_status == "incompatible_v5e_no_native_fp8"
     assert q4_bf16.weights_gib > 100.0
