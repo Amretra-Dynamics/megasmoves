@@ -227,3 +227,86 @@ def test_open_weight_provider_real_loopback_http_resilience() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_streaming_list_content_blocks_qwen35_databricks_regression() -> None:
+    """Prevent TypeError when gateways stream delta.content/reasoning as typed block lists."""
+    from megas.models.provider import _split_delta_content
+
+    class _FakeStream:
+        def __init__(self, chunks):
+            self._chunks = iter(chunks)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                raise StopAsyncIteration
+
+    class _DumpBlock:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def model_dump(self):
+            return self._payload
+
+    # Direct helper checks across mixed Databricks/Qwen3.5 block shapes
+    t, r = _split_delta_content(
+        [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan "}]},
+            {"type": "thinking", "thinking": "check units"},
+            {"type": "text", "text": "Vout="},
+            _DumpBlock({"type": "text", "text": "6.0 V"}),
+            {"type": "signature_only"},
+            " (ok)",
+        ],
+        [{"type": "text", "text": " + trace"}],
+    )
+    assert t == "Vout=6.0 V (ok)"
+    assert r == "plan check units + trace"
+
+    chunks = [
+        SimpleNamespace(
+            usage=None,
+            choices=[SimpleNamespace(delta=SimpleNamespace(
+                content=[
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "think"}]},
+                    {"type": "text", "text": "159.15 Hz"},
+                ],
+                reasoning_content=[{"type": "text", "text": " step"}],
+                reasoning=None,
+                tool_calls=None,
+            ), finish_reason=None)],
+        ),
+        SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=8, prompt_tokens_details=None),
+            choices=[SimpleNamespace(delta=SimpleNamespace(
+                content=[" done"],
+                reasoning_content=None,
+                reasoning=None,
+                tool_calls=None,
+            ), finish_reason="stop")],
+        ),
+    ]
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            return _FakeStream(chunks)
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()), models=None)
+    cfg = OpenWeightBackendConfig(
+        model_id="system.ai.qwen35-122b-a10b",
+        served_model_name="system.ai.qwen35-122b-a10b",
+        base_url="https://dbc-example.cloud.databricks.com/ai-gateway/mlflow/v1",
+        api_key="sk-test-token",
+        allow_remote=True,
+    )
+    prov = OpenWeightProvider(cfg, client=fake_client)
+    rep = asyncio.run(prov.complete([{"role": "user", "content": "cutoff?"}], []))
+    assert rep.text == "159.15 Hz done"
+    assert rep.reasoning == "think step"
+    assert rep.prompt_tokens == 20 and rep.completion_tokens == 8
+

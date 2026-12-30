@@ -173,6 +173,61 @@ class ModelReply:
         return _drop_unsigned_thinking(msg)
 
 
+def _coerce_block_text(item: Any) -> tuple[str, str]:
+    """Extract (text, reasoning) strings from a streaming content/reasoning chunk item."""
+    if item is None:
+        return "", ""
+    if isinstance(item, str):
+        return item, ""
+    if isinstance(item, (list, tuple)):
+        t_parts: list[str] = []
+        r_parts: list[str] = []
+        for sub in item:
+            t, r = _coerce_block_text(sub)
+            if t:
+                t_parts.append(t)
+            if r:
+                r_parts.append(r)
+        return "".join(t_parts), "".join(r_parts)
+    if not isinstance(item, dict):
+        if hasattr(item, "model_dump"):
+            item = item.model_dump()
+        else:
+            return "", ""
+    btype = str(item.get("type") or "").strip().lower()
+    if btype in ("reasoning", "thinking", "thought"):
+        parts: list[str] = []
+        for key in ("thinking", "reasoning", "text"):
+            v = item.get(key)
+            if isinstance(v, str) and v:
+                parts.append(v)
+        summary = item.get("summary")
+        if isinstance(summary, (list, tuple)):
+            for s in summary:
+                st, sr = _coerce_block_text(s)
+                if st:
+                    parts.append(st)
+                if sr:
+                    parts.append(sr)
+        return "", "".join(parts)
+    for key in ("text", "output_text", "content"):
+        v = item.get(key)
+        if isinstance(v, str) and v:
+            return v, ""
+        if isinstance(v, (list, tuple)):
+            t, r = _coerce_block_text(v)
+            if t or r:
+                return t, r
+    return "", ""
+
+
+def _split_delta_content(content: Any, reasoning_val: Any) -> tuple[str, str]:
+    """Safely normalize string or typed-block-list delta fields (e.g. Databricks Qwen3.5)."""
+    c_text, c_reason = _coerce_block_text(content)
+    r_text, r_reason = _coerce_block_text(reasoning_val)
+    return c_text, c_reason + r_text + r_reason
+
+
 def _extra_fields(obj: Any, known: set[str]) -> dict[str, Any]:
     fields = getattr(obj, "model_extra", None) or {}
     return {k: v for k, v in fields.items() if k not in known and v is not None}
@@ -427,8 +482,12 @@ class ModelProvider:
                     continue
                 delta = choices[0].delta
                 reply.finish = choices[0].finish_reason or reply.finish
-                reply.text += getattr(delta, "content", None) or ""
-                reply.reasoning += getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None) or ""
+                d_text, d_reason = _split_delta_content(
+                    getattr(delta, "content", None),
+                    getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None),
+                )
+                reply.text += d_text
+                reply.reasoning += d_reason
                 reply.extra = _merge_extra(reply.extra, _extra_fields(delta, DELTA_FIELDS))
                 for part in getattr(delta, "tool_calls", None) or []:
                     reply.add_call_delta(part)
