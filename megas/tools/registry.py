@@ -9,6 +9,7 @@ import posixpath
 import re
 from typing import Any
 
+from engineering.common.evidence import VerificationCheck
 from matterpkg.resolver.resolver import EngineeringResolver
 from megas.adapters.base import EnvironmentAdapter
 from megas.adapters.ple.mcp import MCPError, StreamableMCPClient
@@ -45,8 +46,9 @@ def _tool_def(name: str, description: str, required: list[str], **props: Any) ->
 
 def core_tool_defs() -> list[dict[str, Any]]:
     return [
-        _tool_def("bash", "Run a bash command inside the task container (no internet access). Files persist; cd/env do not.", ["command"],
-                  command={"type": "string"}, timeout_sec={"type": "integer"}),
+        _tool_def("bash", "Run a command inside the offline task container. Files persist, cd/env do not. Declare exact deliverable paths in outputs, relative to the task workdir or absolute.", ["command"],
+                  command={"type": "string"}, timeout_sec={"type": "integer"},
+                  outputs={"type": "array", "items": {"type": "string"}, "maxItems": 128}),
         _tool_def("read_file", "Read a project file (text, JSON, CSV, PDF, DOCX incl. tables, XLSX formulas/values) wrapped as untrusted evidence.", ["path"],
                   path={"type": "string"}),
         _tool_def("list_files", "List workspace files (populating the engineering workspace inventory).", [],
@@ -70,7 +72,7 @@ def core_tool_defs() -> list[dict[str, Any]]:
                   action={"type": "string", "enum": ["add", "status", "snapshot"]}, node_id={"type": "string"},
                   objective={"type": "string"}, discipline={"type": "string"}, dependencies={"type": "array", "items": {"type": "string"}},
                   status={"type": "string"}, evidence_ref={"type": "string"}, failure_note={"type": "string"}),
-        _tool_def("verify_artifact", "Independently read and validate a generated deliverable file in the task container.", ["path"],
+        _tool_def("verify_artifact", "Register a final deliverable for rechecking, then read and validate it. Required sections apply to text, Markdown, PDF and DOCX.", ["path"],
                   path={"type": "string"}, required_sections={"type": "array", "items": {"type": "string"}}),
     ]
 
@@ -100,9 +102,45 @@ class ToolRegistry:
         self.mcp_tools: dict[str, tuple[StreamableMCPClient, dict[str, Any]]] = {}
         self.tool_defs = core_tool_defs()
         self.files_written: list[str] = []
+        # A command can fail before producing all its declared files. Keep
+        # expectations separate from successful writes for checkpoint accuracy.
+        self.artifact_requirements: dict[str, tuple[str, ...]] = {}
 
     def _container_path(self, path: str) -> str:
-        return path if path.startswith("/") else posixpath.join(self.adapter.workdir, path)
+        return posixpath.normpath(posixpath.join(self.adapter.workdir, path))
+
+    @property
+    def verification_paths(self) -> list[str]:
+        return list(dict.fromkeys([*self.artifact_requirements, *self.files_written]))
+
+    @staticmethod
+    def _string_list(value: Any, name: str) -> list[str]:
+        if not isinstance(value, list) or len(value) > 128 or any(
+            not isinstance(item, str) or not item.strip() or "\x00" in item for item in value
+        ):
+            raise ValueError(f"{name} must be an array of up to 128 nonempty strings")
+        return value
+
+    async def check_artifact(self, path: str) -> list[VerificationCheck]:
+        """Replace only this file's prior checks, including stale parse errors."""
+        try:
+            raw = await self.adapter.read_file(path)
+        except Exception as exc:  # adapter transport errors and unavailable files
+            missing = isinstance(exc, FileNotFoundError) or "no such file" in str(exc).lower()
+            checks = [VerificationCheck(
+                f"artifact:{path}:read", "artifact", "failed" if missing else "uncertain",
+                f"Could not verify {path} ({type(exc).__name__}). Check its existence, size and access.",
+                True,
+            )]
+        else:
+            if path not in self.files_written:
+                self.files_written.append(path)
+            checks = verify_artifact_bytes(path, raw, required_sections=self.artifact_requirements.get(path, ()))
+        self.verifier.checks = [
+            c for c in self.verifier.checks if c.check_id.rpartition(":")[0] != f"artifact:{path}"
+        ]
+        self.verifier.extend(checks)
+        return checks
 
     async def discover_mcp(self) -> str:
         for spec in self.adapter.mcp_servers:
@@ -155,9 +193,13 @@ class ToolRegistry:
         out = [t for t in self.tool_defs if t["function"]["name"] in READ_ONLY_TOOL_NAMES or t["function"]["name"] in ("mcp_find",)]
         return out
 
-    async def execute(self, name: str, args: dict[str, Any]) -> str:
-        await self.adapter.log(redact_secrets(f"tool:{name} {json.dumps(args)[:300]}"))
+    async def execute(self, name: str, args: dict[str, Any], *, reserve_sec: float | None = None) -> str:
+        # Arguments can contain entire private documents, commands or program text.
+        await self.adapter.log(redact_secrets(f"tool:{name}"))
         try:
+            reserve = self.finish_margin_sec if reserve_sec is None else reserve_sec
+            left = self.adapter.time_left()
+            cap = 600 if left is None else max(1, min(600, int(left - reserve)))
             if name == "mcp_find":
                 return self._mcp_find(str(args.get("query", "")))
             if name == "mcp_call":
@@ -180,8 +222,9 @@ class ToolRegistry:
                 safe, reason = validate_command_safety(cmd)
                 if not safe:
                     return f"error: {reason}"
-                left = self.adapter.time_left()
-                cap = 600 if left is None else max(1, min(600, int(left - self.finish_margin_sec)))
+                outputs = self._string_list(args.get("outputs", []), "outputs")
+                for output in outputs:
+                    self.artifact_requirements.setdefault(self._container_path(output), ())
                 timeout = positive_int(args.get("timeout_sec", 120), 120, cap)
                 res = await self.adapter.exec(cmd, timeout_sec=timeout)
                 note = " (timed out)" if res.timed_out else ""
@@ -191,7 +234,7 @@ class ToolRegistry:
                 limit = positive_int(args.get("max_entries", 200), 200, 1000)
                 import shlex
                 cmd = f"find {shlex.quote(target)} -maxdepth 5 -type f -not -path '*/.git/*' -printf '%s\\t%p\\n' 2>/dev/null | head -n {limit}"
-                res = await self.adapter.exec(cmd, timeout_sec=30)
+                res = await self.adapter.exec(cmd, timeout_sec=min(30, cap))
                 entries = []
                 for line in res.output.splitlines():
                     parts = line.split("\t", 1)
@@ -204,7 +247,7 @@ class ToolRegistry:
                 target = self._container_path(str(args.get("directory") or "."))
                 query = str(args["query"])
                 cmd = f"grep -rniI --max-count=5 -F -- {shlex.quote(query)} {shlex.quote(target)} 2>/dev/null | head -n 100"
-                res = await self.adapter.exec(cmd, timeout_sec=30)
+                res = await self.adapter.exec(cmd, timeout_sec=min(30, cap))
                 return clip_text(redact_secrets(res.output or "(no matches)"))
             if name == "read_file":
                 cpath = self._container_path(str(args["path"]))
@@ -251,10 +294,11 @@ class ToolRegistry:
             if name == "plan_update":
                 return self._plan_update(args)
             if name == "verify_artifact":
-                cpath = self._container_path(str(args["path"]))
-                raw = await self.adapter.read_file(cpath)
-                checks = verify_artifact_bytes(cpath, raw, required_sections=args.get("required_sections") or ())
-                self.verifier.extend(checks)
+                cpath = self._container_path(self._string_list([args["path"]], "path")[0])
+                sections = self._string_list(args.get("required_sections", []), "required_sections")
+                previous = self.artifact_requirements.get(cpath, ())
+                self.artifact_requirements[cpath] = tuple(dict.fromkeys([*previous, *sections]))
+                checks = await self.check_artifact(cpath)
                 return json.dumps([c.to_dict() for c in checks], indent=2)
             return f"error: unknown tool {name!r}"
         except (PLEProtocolError, MCPError, KeyError, TypeError, ValueError, FileNotFoundError, PermissionError) as exc:

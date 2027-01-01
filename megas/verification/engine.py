@@ -195,6 +195,41 @@ def verify_citation_register(
     )
 
 
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number: {token[:48]}")
+    return value
+
+
+def _verify_zip(path: str, raw: bytes) -> VerificationCheck:
+    """Check transport integrity and common machine-readable results without extraction."""
+    check_id = f"artifact:{path}:zip"
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        files = [item for item in zf.infolist() if not item.is_dir()]
+        if not any(item.file_size for item in files):
+            return VerificationCheck(check_id, "artifact", "failed", "ZIP contains no nonempty files", True)
+        if len({item.filename for item in files}) != len(files):
+            return VerificationCheck(check_id, "artifact", "failed", "ZIP contains duplicate file names", True)
+        if len(files) > 4096 or sum(item.file_size for item in files) > 64 * 1024**2:
+            return VerificationCheck(check_id, "artifact", "uncertain", "ZIP exceeds in-memory verification budget", True)
+        # Inspect only flat result files here. Nested containers are never expanded.
+        bad = zf.testzip()
+        if bad is not None:
+            return VerificationCheck(check_id, "artifact", "failed", f"ZIP corrupt entry: {bad}", True)
+        inspected = 0
+        for item in files:
+            if not item.filename.lower().endswith((".json", ".csv")):
+                continue
+            if item.file_size > 4 * 1024**2:
+                return VerificationCheck(check_id, "artifact", "uncertain", f"Large result needs separate review: {item.filename}", True)
+            for check in verify_artifact_bytes(item.filename, zf.read(item)):
+                if check.status == "failed":
+                    return VerificationCheck(check_id, "artifact", "failed", f"{item.filename}: {check.summary}", True)
+            inspected += 1
+    return VerificationCheck(check_id, "artifact", "passed", f"ZIP integrity OK ({len(files)} files, {inspected} JSON/CSV checked)", True)
+
+
 def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[str] = ()) -> list[VerificationCheck]:
     """Inspect deliverable bytes according to format and verify structural/formula integrity."""
     checks: list[VerificationCheck] = []
@@ -205,7 +240,7 @@ def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[
     lower = path.lower()
     try:
         if lower.endswith(".json"):
-            json.loads(raw.decode("utf-8"))
+            json.loads(raw.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float)
             checks.append(VerificationCheck(f"artifact:{path}:parse", "artifact", "passed", "Valid UTF-8 JSON", True))
         elif lower.endswith((".yaml", ".yml")):
             yaml.safe_load(raw.decode("utf-8"))
@@ -294,11 +329,7 @@ def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[
                 )
             )
         elif lower.endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-                bad = zf.testzip()
-                names = zf.namelist()
-            ok = bad is None and len(names) > 0
-            checks.append(VerificationCheck(f"artifact:{path}:zip", "artifact", "passed" if ok else "failed", f"ZIP integrity OK ({len(names)} file(s))" if ok else f"ZIP corrupt entry: {bad}", True))
+            checks.append(_verify_zip(path, raw))
         elif lower.endswith(".ifc"):
             res = inspect_ifc_step(raw.decode("utf-8", errors="replace"))
             checks.append(VerificationCheck(f"artifact:{path}:ifc", "artifact", res["status"], f"IFC schema={res['schema']}, entities={res['entity_count']}, dup_guids={res['duplicate_guid_count']}", True))
@@ -341,7 +372,10 @@ class VerificationReport:
     def overall_status(self) -> str:
         if any(c.status == "failed" for c in self.checks):
             return "failed"
-        if self.independent_review_verdict and self.independent_review_verdict.upper() != "PASS":
+        verdict = (self.independent_review_verdict or "").upper()
+        if verdict == "UNCERTAIN":
+            return "uncertain"
+        if verdict and verdict != "PASS":
             return "failed"
         if not self.checks or any(c.status == "uncertain" for c in self.checks):
             return "uncertain"

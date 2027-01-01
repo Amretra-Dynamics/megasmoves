@@ -9,10 +9,8 @@ ExecutionCheckpoint, and VerificationReport.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
-import time
 import uuid
 from typing import Any
 
@@ -29,11 +27,7 @@ from megas.models.provider import (
 from megas.planning.task_graph import EngineeringTaskGraph, EngineeringTaskNode
 from megas.recovery.checkpoint import ExecutionCheckpoint, ProgressLoopDetector
 from megas.tools.registry import ToolRegistry
-from megas.verification.engine import (
-    VerificationReport,
-    verify_artifact_bytes,
-    verify_cross_discipline_consistency,
-)
+from megas.verification.engine import VerificationReport, verify_cross_discipline_consistency
 
 WRAP_UP_PROMPT = {
     "role": "user",
@@ -79,7 +73,9 @@ class MegasPhysicalRuntime:
     def _record_stage(self, stage: str) -> None:
         self.stage_history.append(stage)
         self.checkpoint.stage = stage
-        if stage not in self.checkpoint.completed_steps:
+        if stage in ("verification_failed", "verification_uncertain"):
+            self.checkpoint.failed_steps.append({"stage": "verify", "status": self.verifier.overall_status()})
+        elif stage not in self.checkpoint.completed_steps:
             self.checkpoint.completed_steps.append(stage)
         self.checkpoint.deliverables_written = list(self.tools.files_written)
         self.checkpoint.task_graph_snapshot = self.plan.snapshot()
@@ -112,14 +108,19 @@ class MegasPhysicalRuntime:
         set_final: bool = False,
     ) -> str:
         role_tools = self.tools.defs_for_role(read_only=read_only)
+        offered = {tool["function"]["name"] for tool in role_tools}
+        self.loop_detector.mark_progress()
         nudges = 0
         head = ""
         for _turn in range(self.max_turns_per_step):
             left = self.adapter.time_left()
-            wrap_up = left is not None and left < wrap_up_at_remaining
+            if left is not None and left <= 5.0:
+                return head
+            wrap_up = left is not None and left <= wrap_up_at_remaining + 5.0
             if wrap_up and messages[-1:] != [WRAP_UP_PROMPT]:
                 messages.append(dict(WRAP_UP_PROMPT))
-            reserve = 0.0 if left is None else (min(60.0, max(5.0, left - 5.0)) if wrap_up else wrap_up_at_remaining)
+            # A wrap-up may borrow only a short response window from the next role.
+            reserve = 0.0 if left is None else (max(5.0, left - 15.0) if wrap_up else wrap_up_at_remaining)
             try:
                 reply = await self.provider.complete(
                     messages,
@@ -158,12 +159,23 @@ class MegasPhysicalRuntime:
             stall_triggered = False
             for call, args in zip(reply.calls.values(), parsed_args):
                 canon = json.dumps(args, sort_keys=True) if isinstance(args, dict) else str(args)
-                is_write = call["name"] in ("write_file", "edit_file", "plan_update", "context_record")
-                if isinstance(args, dict):
-                    result = await self.tools.execute(call["name"], args)
+                left = self.adapter.time_left()
+                if call["name"] not in offered:
+                    result = "error: tool unavailable for this role"
+                elif left is not None and left <= wrap_up_at_remaining + 1.0:
+                    result = "error: skipped because the step budget expired"
+                elif isinstance(args, dict):
+                    if read_only and call["name"] == "bash":
+                        args = {k: v for k, v in args.items() if k != "outputs"}
+                    result = await self.tools.execute(call["name"], args, reserve_sec=wrap_up_at_remaining)
                 else:
                     result = args
-                loop_state = self.loop_detector.record_call(call["name"], canon, made_progress=is_write and not result.startswith("error:"))
+                # Distinct inspections and successful calculations are progress too.
+                # The independent identical-call guard still catches repeated reads.
+                progress = not result.startswith("error:") and (
+                    call["name"] != "bash" or result.startswith("exit code 0\n")
+                )
+                loop_state = self.loop_detector.record_call(call["name"], canon, made_progress=progress)
                 if loop_state["stalled"]:
                     stall_triggered = True
                     result += f"\n[LOOP GUARD: {loop_state['reason']} Change strategy, verify current files, or conclude.]"
@@ -258,14 +270,21 @@ class MegasPhysicalRuntime:
 
         if not direct_mode:
             ver_role = ROLES["verification_engineer"]
-            for round_idx in range(self.max_repair_rounds):
-                if not has_time(until_share(ver_role.time_share_end)):
+            for round_idx in range(self.max_repair_rounds + 1):
+                # The last permitted repair still gets a fresh review. Reserve
+                # time for summary submission even if the first review runs long.
+                review_reserve = max(finish_margin, until_share(ver_role.time_share_end))
+                if round_idx or not has_time(review_reserve):
+                    review_reserve = finish_margin
+                if not has_time(review_reserve):
+                    self.verifier.independent_review_verdict = "UNCERTAIN"
+                    self.verifier.independent_review_notes = "No time for independent review of latest outputs."
                     break
                 self.verifier.independent_review_verdict = None
                 self.verifier.independent_review_notes = ""
                 review_prompt = (
                     f"## Task\n{instruction}\n\n## Engineering Plan\n{plan_text}\n\n"
-                    f"## Files Written\n{self.tools.files_written}\n\n"
+                    f"## Paths to verify (including declared outputs)\n{self.tools.verification_paths}\n\n"
                     f"## Specialist Summary\n{summary}\n\n"
                     f"## Deterministic Verification Snapshot\n{json.dumps(self.verifier.to_dict(), indent=2)[:8000]}"
                 )
@@ -276,44 +295,56 @@ class MegasPhysicalRuntime:
                 verdict = await self._run_role_loop(
                     "verification_engineer",
                     ver_msgs,
-                    wrap_up_at_remaining=until_share(ver_role.time_share_end),
+                    wrap_up_at_remaining=review_reserve,
                     read_only=True,
                 )
                 normalized = verdict.strip("*_. \r\n\t").upper()
-                self.verifier.independent_review_verdict = "PASS" if normalized in ("PASS",) else ("UNCERTAIN" if not normalized else "FAIL")
+                self.verifier.independent_review_verdict = (
+                    "PASS" if normalized == "PASS" else ("UNCERTAIN" if normalized in ("", "UNCERTAIN") else "FAIL")
+                )
                 self.verifier.independent_review_notes = verdict[:4000]
                 await self.adapter.log(f"verification round {round_idx + 1}: {self.verifier.independent_review_verdict}")
-                if self.verifier.independent_review_verdict == "PASS" or not has_time(finish_margin):
+                # A model's PASS cannot erase a known failure or unreadable output.
+                failures = [c for c in self.verifier.checks if c.status == "failed"]
+                failures.extend(c for c in self.verifier.checks if c.status == "uncertain" and c.hard_constraint)
+                if self.verifier.independent_review_verdict == "PASS" and not failures:
                     break
+                if round_idx == self.max_repair_rounds or not has_time(finish_margin):
+                    break
+                details = "\n".join(f"{c.check_id} [{c.status}]: {c.summary[:500]}" for c in failures)[:6000]
                 exec_msgs.append({
                     "role": "user",
                     "content": (
-                        f"Independent verification round {round_idx + 1} reported gaps:\n{verdict}\n\n"
+                        f"Independent verification round {round_idx + 1} reported gaps:\n{verdict[:4000]}\n\n"
+                        f"Deterministic checks needing attention:\n{details or 'None'}\n\n"
                         "Fix every identified gap, re-verify deliverables, and reply with your updated summary."
                     ),
                 })
                 summary = await self._run_role_loop(
                     "execution_specialist",
                     exec_msgs,
-                    wrap_up_at_remaining=finish_margin,
+                    wrap_up_at_remaining=finish_margin + MIN_STEP_SEC + 15.0
+                    if has_time(finish_margin + MIN_STEP_SEC + 15.0) else finish_margin,
                     read_only=False,
                     set_final=True,
                 ) or summary
+                self.verifier.independent_review_verdict = "UNCERTAIN"
+                self.verifier.independent_review_notes = "Repair awaiting fresh review."
                 await self._refresh_deterministic_verification()
                 self._record_stage(f"repair_round_{round_idx + 1}")
 
-        self.plan.mark_status("verify", "verified", evidence_ref=f"overall:{self.verifier.overall_status()}")
+        self._record_verification_status()
         self._record_stage("verification_completed")
 
         # Step 13-14: Final Reviewer reconciliation (when time permits and not trivial direct mode)
         final = summary or getattr(self.adapter, "final_message", "")
-        if not direct_mode and self.tools.files_written and has_time(finish_margin):
+        if not direct_mode and self.tools.verification_paths and has_time(finish_margin):
             rev_role = ROLES["final_reviewer"]
             rev_msgs = [
                 {"role": "system", "content": rev_role.system_prompt},
                 {"role": "user", "content": (
                     f"## Task\n{instruction}\n\n"
-                    f"## Deliverables\n{self.tools.files_written}\n\n"
+                    f"## Paths to reconcile (including declared outputs)\n{self.tools.verification_paths}\n\n"
                     f"## Verification Report\n{json.dumps(self.verifier.to_dict(), indent=2)[:8000]}\n\n"
                     f"## Draft Summary\n{final}"
                 )},
@@ -327,9 +358,17 @@ class MegasPhysicalRuntime:
             )
             if reviewed:
                 final = reviewed
-        self.plan.mark_status("complete", "completed", evidence_ref="done")
-        self._record_stage("completed")
+        # Final reviewers can request extra checks on a declared deliverable.
+        self._record_verification_status()
+        status = self.verifier.overall_status()
+        self.plan.mark_status("complete", "completed" if status == "passed" else "blocked", evidence_ref=f"overall:{status}")
+        self._record_stage("completed" if status == "passed" else f"verification_{status}")
         return final
+
+    def _record_verification_status(self) -> None:
+        status = self.verifier.overall_status()
+        state = {"passed": "verified", "failed": "failed", "uncertain": "blocked"}[status]
+        self.plan.mark_status("verify", state, evidence_ref=f"overall:{status}")
 
     async def _refresh_deterministic_verification(self) -> None:
         """Re-run cross-discipline and per-artifact checks cleanly (no stale failures)."""
@@ -338,9 +377,5 @@ class MegasPhysicalRuntime:
             if c.check_id != "cross_discipline:conflicts" and not c.check_id.startswith("artifact:")
         ]
         self.verifier.add(verify_cross_discipline_consistency(self.context.indexes["conflicting_information"]))
-        for written_path in list(self.tools.files_written):
-            try:
-                raw = await self.adapter.read_file(written_path)
-                self.verifier.extend(verify_artifact_bytes(written_path, raw))
-            except Exception as exc:  # noqa: BLE001
-                await self.adapter.log(f"deterministic artifact check skipped for {written_path}: {exc}")
+        for path in self.tools.verification_paths:
+            await self.tools.check_artifact(path)
