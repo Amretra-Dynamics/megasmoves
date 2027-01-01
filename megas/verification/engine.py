@@ -16,6 +16,7 @@ Unexecuted checks are NEVER marked `passed`.
 from __future__ import annotations
 
 import ast
+from contextlib import closing
 import csv
 import io
 import json
@@ -202,6 +203,61 @@ def _finite_float(token: str) -> float:
     return value
 
 
+def _verify_csv(path: str, raw: bytes) -> VerificationCheck:
+    rows = 0
+    errors: list[str] = []
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+        for line, row in enumerate(csv.reader(stream, strict=True), 1):
+            if not any(cell.strip() for cell in row):
+                continue
+            rows += 1
+            for index, cell in enumerate(row, 1):
+                if "#" not in cell or len(errors) >= 5:
+                    continue
+                for token in FORMULA_ERRORS:
+                    if token in cell:
+                        errors.append(f"row {line} column {index}: {token}")
+                        break
+    ok = bool(rows) and not errors
+    return VerificationCheck(
+        f"artifact:{path}:csv", "artifact", "passed" if ok else "failed",
+        f"CSV parsed ({rows} nonblank rows)" if ok else f"CSV error(s): {errors or ['empty']}", True,
+    )
+
+
+def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
+    import openpyxl
+
+    errors: list[str] = []
+    populated = False
+    # Stream both XML views in lockstep. Looking up cached values by coordinate
+    # would repeatedly scan data in read-only mode and expand sparse sheets.
+    with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True)) as formulas, \
+         closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)) as cached:
+        for sheet in formulas.worksheets:
+            values = cached[sheet.title]
+            sheet.reset_dimensions()
+            values.reset_dimensions()
+            for row, saved in zip(sheet.iter_rows(), values.iter_rows(), strict=True):
+                for cell, value in zip(row, saved, strict=True):
+                    if cell.value is None:
+                        continue
+                    populated = True
+                    for candidate in (cell, value):
+                        text = candidate.value
+                        if isinstance(text, str) and "#" in text and len(errors) < 5:
+                            token = next((s for s in FORMULA_ERRORS if s in text), None)
+                            if token:
+                                errors.append(f"{sheet.title}!{cell.coordinate}:{token}")
+                                break
+        count = len(formulas.worksheets)
+    ok = populated and not errors
+    return VerificationCheck(
+        f"artifact:{path}:xlsx", "artifact", "passed" if ok else "failed",
+        f"XLSX valid ({count} sheet(s))" if ok else f"XLSX error(s): {errors or ['no populated cells']}", True,
+    )
+
+
 def _verify_zip(path: str, raw: bytes) -> VerificationCheck:
     """Check transport integrity and common machine-readable results without extraction."""
     check_id = f"artifact:{path}:zip"
@@ -249,44 +305,9 @@ def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[
             ast.parse(raw.decode("utf-8"), filename=path)
             checks.append(VerificationCheck(f"artifact:{path}:syntax", "artifact", "passed", "Valid Python AST syntax", True))
         elif lower.endswith(".csv"):
-            text = raw.decode("utf-8")
-            rows = list(csv.reader(io.StringIO(text)))
-            errs = [tok for r in rows for cell in r for tok in FORMULA_ERRORS if tok in cell]
-            ok = bool(rows) and not errs
-            checks.append(
-                VerificationCheck(
-                    f"artifact:{path}:csv",
-                    "artifact",
-                    "passed" if ok else "failed",
-                    f"CSV parsed ({len(rows)} rows)" if ok else f"CSV error(s): {errs[:5] or ['empty']}",
-                    True,
-                )
-            )
+            checks.append(_verify_csv(path, raw))
         elif lower.endswith(".xlsx"):
-            import openpyxl
-
-            wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
-            wb_val = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
-            errs = []
-            for sname in wb.sheetnames:
-                ws, wsv = wb[sname], wb_val[sname]
-                for row in ws.iter_rows():
-                    for cell in row:
-                        for v in (cell.value, wsv[cell.coordinate].value):
-                            if isinstance(v, str):
-                                for tok in FORMULA_ERRORS:
-                                    if tok in v:
-                                        errs.append(f"{sname}!{cell.coordinate}:{tok}")
-            ok = bool(wb.sheetnames) and not errs
-            checks.append(
-                VerificationCheck(
-                    f"artifact:{path}:xlsx",
-                    "artifact",
-                    "passed" if ok else "failed",
-                    f"XLSX valid ({len(wb.sheetnames)} sheet(s))" if ok else f"XLSX formula error(s): {errs[:5]}",
-                    True,
-                )
-            )
+            checks.append(_verify_xlsx(path, raw))
         elif lower.endswith(".docx"):
             import docx
 
@@ -380,6 +401,34 @@ class VerificationReport:
         if not self.checks or any(c.status == "uncertain" for c in self.checks):
             return "uncertain"
         return "passed"
+
+    def review_snapshot(self) -> str:
+        """Compact, complete JSON for model review. Keep late failures visible."""
+        ranked = sorted(
+            self.checks,
+            key=lambda c: ({"failed": 0, "uncertain": 1, "passed": 2, "not_applicable": 3}[c.status], not c.hard_constraint),
+        )
+        rows: list[dict[str, Any]] = []
+        snapshot = {
+            "overall_status": self.overall_status(),
+            "counts": self.counts(),
+            "independent_review_verdict": self.independent_review_verdict,
+            "independent_review_notes": self.independent_review_notes[:1200],
+            "checks": rows,
+            "omitted_checks": len(ranked),
+        }
+        remaining = 8000 - len(json.dumps(snapshot, ensure_ascii=False))
+        for check in ranked:
+            row = {
+                "check_id": check.check_id[:280], "status": check.status,
+                "hard": check.hard_constraint, "summary": check.summary[:400],
+            }
+            remaining -= len(json.dumps(row, ensure_ascii=False)) + 2
+            if remaining < 0:
+                break
+            rows.append(row)
+        snapshot["omitted_checks"] = len(ranked) - len(rows)
+        return json.dumps(snapshot, ensure_ascii=False)
 
     def to_dict(self, *, objective: float | None = None, o_naive: float = 0.0) -> dict[str, Any]:
         return {

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import re
@@ -66,7 +67,7 @@ def core_tool_defs() -> list[dict[str, Any]]:
                   package={"type": "string"}, operation={"type": "string"}, payload={"type": "object"}),
         _tool_def("context_record", "Record a sourced engineering fact (confirmed/assumed/reference/unknown) in structured indexes.", ["category", "data", "source_ref", "status"],
                   category={"type": "string"}, data={"type": "object"}, source_ref={"type": "string"}, status={"type": "string"}),
-        _tool_def("context_query", "Retrieve relevant indexed project excerpts within a character budget.", ["query"],
+        _tool_def("context_query", "Retrieve matching recorded facts and indexed project excerpts around a phrase or engineering term.", ["query"],
                   query={"type": "string"}, max_items={"type": "integer"}),
         _tool_def("plan_update", "Add/update a node or record evidence status in the engineering task graph.", ["action", "node_id"],
                   action={"type": "string", "enum": ["add", "status", "snapshot"]}, node_id={"type": "string"},
@@ -105,6 +106,8 @@ class ToolRegistry:
         # A command can fail before producing all its declared files. Keep
         # expectations separate from successful writes for checkpoint accuracy.
         self.artifact_requirements: dict[str, tuple[str, ...]] = {}
+        # Per-mission, one version per path. Never retain the original bytes.
+        self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], list[VerificationCheck]]] = {}
 
     def _container_path(self, path: str) -> str:
         return posixpath.normpath(posixpath.join(self.adapter.workdir, path))
@@ -121,11 +124,12 @@ class ToolRegistry:
             raise ValueError(f"{name} must be an array of up to 128 nonempty strings")
         return value
 
-    async def check_artifact(self, path: str) -> list[VerificationCheck]:
+    async def check_artifact(self, path: str, *, replace: bool = True) -> list[VerificationCheck]:
         """Replace only this file's prior checks, including stale parse errors."""
         try:
             raw = await self.adapter.read_file(path)
         except Exception as exc:  # adapter transport errors and unavailable files
+            self._artifact_results.pop(path, None)
             missing = isinstance(exc, FileNotFoundError) or "no such file" in str(exc).lower()
             checks = [VerificationCheck(
                 f"artifact:{path}:read", "artifact", "failed" if missing else "uncertain",
@@ -135,10 +139,20 @@ class ToolRegistry:
         else:
             if path not in self.files_written:
                 self.files_written.append(path)
-            checks = verify_artifact_bytes(path, raw, required_sections=self.artifact_requirements.get(path, ()))
-        self.verifier.checks = [
-            c for c in self.verifier.checks if c.check_id.rpartition(":")[0] != f"artifact:{path}"
-        ]
+            # Commands, MCP and other processes can change files. Read fresh
+            # bytes every time, reusing only the expensive parse of equal bytes.
+            digest = hashlib.sha256(raw).digest()
+            requirements = self.artifact_requirements.get(path, ())
+            cached = self._artifact_results.get(path)
+            if cached is not None and cached[:2] == (digest, requirements):
+                checks = list(cached[2])
+            else:
+                checks = verify_artifact_bytes(path, raw, required_sections=requirements)
+                self._artifact_results[path] = (digest, requirements, list(checks))
+        if replace:
+            self.verifier.checks = [
+                c for c in self.verifier.checks if c.check_id.rpartition(":")[0] != f"artifact:{path}"
+            ]
         self.verifier.extend(checks)
         return checks
 
@@ -290,7 +304,9 @@ class ToolRegistry:
                 entry = self.context.record_item(args["category"], args["data"], source_ref=args["source_ref"], status=args["status"])
                 return json.dumps(entry, indent=2)
             if name == "context_query":
-                return clip_text(json.dumps(self.context.query(args["query"], max_items=int(args.get("max_items", 8))), indent=2))
+                query = str(args["query"])
+                count = positive_int(args.get("max_items", 8), 8, 20)
+                return clip_text(json.dumps(self.context.query(query, max_items=count), ensure_ascii=False))
             if name == "plan_update":
                 return self._plan_update(args)
             if name == "verify_artifact":

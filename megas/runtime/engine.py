@@ -268,9 +268,14 @@ class MegasPhysicalRuntime:
         # Step 10-12: Deterministic verification + Independent Verification Engineer + Repair Loop
         await self._refresh_deterministic_verification()
 
-        if not direct_mode:
-            ver_role = ROLES["verification_engineer"]
-            for round_idx in range(self.max_repair_rounds + 1):
+        ver_role = ROLES["verification_engineer"]
+        # Short tasks retain the single-role path. Permit one targeted fix
+        # only if actual deterministic failures exist and time remains.
+        repair_limit = min(1, self.max_repair_rounds) if direct_mode else self.max_repair_rounds
+        previous_gaps: set[str] = set()
+        for round_idx in range(repair_limit + 1):
+            verdict = ""
+            if not direct_mode:
                 # The last permitted repair still gets a fresh review. Reserve
                 # time for summary submission even if the first review runs long.
                 review_reserve = max(finish_margin, until_share(ver_role.time_share_end))
@@ -286,7 +291,7 @@ class MegasPhysicalRuntime:
                     f"## Task\n{instruction}\n\n## Engineering Plan\n{plan_text}\n\n"
                     f"## Paths to verify (including declared outputs)\n{self.tools.verification_paths}\n\n"
                     f"## Specialist Summary\n{summary}\n\n"
-                    f"## Deterministic Verification Snapshot\n{json.dumps(self.verifier.to_dict(), indent=2)[:8000]}"
+                    f"## Deterministic Verification Snapshot\n{self.verifier.review_snapshot()}"
                 )
                 ver_msgs = [
                     {"role": "system", "content": ver_role.system_prompt.format(workdir=self.adapter.workdir, mcp_note=self.mcp_note)},
@@ -304,34 +309,49 @@ class MegasPhysicalRuntime:
                 )
                 self.verifier.independent_review_notes = verdict[:4000]
                 await self.adapter.log(f"verification round {round_idx + 1}: {self.verifier.independent_review_verdict}")
-                # A model's PASS cannot erase a known failure or unreadable output.
-                failures = [c for c in self.verifier.checks if c.status == "failed"]
-                failures.extend(c for c in self.verifier.checks if c.status == "uncertain" and c.hard_constraint)
-                if self.verifier.independent_review_verdict == "PASS" and not failures:
-                    break
-                if round_idx == self.max_repair_rounds or not has_time(finish_margin):
-                    break
-                details = "\n".join(f"{c.check_id} [{c.status}]: {c.summary[:500]}" for c in failures)[:6000]
-                exec_msgs.append({
-                    "role": "user",
-                    "content": (
-                        f"Independent verification round {round_idx + 1} reported gaps:\n{verdict[:4000]}\n\n"
-                        f"Deterministic checks needing attention:\n{details or 'None'}\n\n"
-                        "Fix every identified gap, re-verify deliverables, and reply with your updated summary."
-                    ),
-                })
-                summary = await self._run_role_loop(
-                    "execution_specialist",
-                    exec_msgs,
-                    wrap_up_at_remaining=finish_margin + MIN_STEP_SEC + 15.0
-                    if has_time(finish_margin + MIN_STEP_SEC + 15.0) else finish_margin,
-                    read_only=False,
-                    set_final=True,
-                ) or summary
+            failures = [c for c in self.verifier.checks if c.status == "failed"]
+            failures.extend(c for c in self.verifier.checks if c.status == "uncertain" and c.hard_constraint)
+            if not failures and (direct_mode or self.verifier.independent_review_verdict == "PASS"):
+                break
+            if round_idx == repair_limit or not has_time(finish_margin):
+                break
+
+            gaps = {c.check_id for c in failures}
+            repeated = bool(gaps & previous_gaps)
+            previous_gaps = gaps
+            details = "\n".join(f"{c.check_id} [{c.status}]: {c.summary[:500]}" for c in failures)[:6000]
+            review_type = "Deterministic" if direct_mode else "Independent"
+            prompt = (
+                f"{review_type} verification round {round_idx + 1} reported gaps:\n{verdict[:4000]}\n\n"
+                f"Deterministic checks needing attention:\n{details or 'None'}\n\n"
+                "Preserve passing results. Fix each reported gap, reopen the files, verify and summarize."
+            )
+            if repeated:
+                prompt += " Some checks failed again. Inspect the saved values and change the repair approach."
+            # Avoid replaying very large command arguments and old tool results
+            # across repairs. Keep the complete task and plan, and start a clean
+            # exchange without editing signed messages or orphaning tool IDs.
+            if sum(len(json.dumps(m, ensure_ascii=False)) for m in exec_msgs[2:]) > 48_000:
+                handoff = (
+                    f"{exec_prompt}\n\n## Latest summary\n{summary[:4000]}\n\n"
+                    f"## Current paths\n{self.tools.verification_paths}\n\n"
+                    "Use read_file and context_query for the current evidence.\n" + prompt
+                )
+                exec_msgs = [exec_msgs[0], {"role": "user", "content": handoff}]
+            else:
+                exec_msgs.append({"role": "user", "content": prompt})
+
+            reserve = finish_margin
+            if not direct_mode and has_time(finish_margin + MIN_STEP_SEC + 15.0):
+                reserve += MIN_STEP_SEC + 15.0
+            summary = await self._run_role_loop(
+                "execution_specialist", exec_msgs, wrap_up_at_remaining=reserve, read_only=False, set_final=True,
+            ) or summary
+            if not direct_mode:
                 self.verifier.independent_review_verdict = "UNCERTAIN"
                 self.verifier.independent_review_notes = "Repair awaiting fresh review."
-                await self._refresh_deterministic_verification()
-                self._record_stage(f"repair_round_{round_idx + 1}")
+            await self._refresh_deterministic_verification()
+            self._record_stage(f"repair_round_{round_idx + 1}")
 
         self._record_verification_status()
         self._record_stage("verification_completed")
@@ -345,7 +365,7 @@ class MegasPhysicalRuntime:
                 {"role": "user", "content": (
                     f"## Task\n{instruction}\n\n"
                     f"## Paths to reconcile (including declared outputs)\n{self.tools.verification_paths}\n\n"
-                    f"## Verification Report\n{json.dumps(self.verifier.to_dict(), indent=2)[:8000]}\n\n"
+                    f"## Verification Report\n{self.verifier.review_snapshot()}\n\n"
                     f"## Draft Summary\n{final}"
                 )},
             ]
@@ -378,4 +398,4 @@ class MegasPhysicalRuntime:
         ]
         self.verifier.add(verify_cross_discipline_consistency(self.context.indexes["conflicting_information"]))
         for path in self.tools.verification_paths:
-            await self.tools.check_artifact(path)
+            await self.tools.check_artifact(path, replace=False)

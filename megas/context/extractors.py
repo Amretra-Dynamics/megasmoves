@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import csv
 import io
 import json
@@ -63,40 +64,50 @@ def extract_text_from_bytes(path: str, raw: bytes, *, max_chars: int = 200_000) 
         try:
             import openpyxl
 
-            wb_f = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
-            wb_v = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
             lines: list[str] = []
-            try:
-                for sheet in wb_f.sheetnames:
-                    ws_f, ws_v = wb_f[sheet], wb_v[sheet]
-                    lines.append(f"=== Sheet: {sheet} ({ws_f.max_row}x{ws_f.max_column}) ===")
-                    for r_idx, row in enumerate(ws_f.iter_rows(values_only=False), 1):
+            written = 0
+            with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True)) as wb_f, \
+                 closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)) as wb_v:
+                for ws_f in wb_f.worksheets:
+                    ws_v = wb_v[ws_f.title]
+                    nrows = ws_f.max_row
+                    lines.append(f"=== Sheet: {ws_f.title} ({nrows or '?'}x{ws_f.max_column or '?'}) ===")
+                    ws_f.reset_dimensions()
+                    ws_v.reset_dimensions()
+                    paired = zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True), strict=True)
+                    for r_idx, (row, cached) in enumerate(paired, 1):
                         if r_idx > 250:
-                            lines.append(f"... ({ws_f.max_row - 250} more rows omitted)")
+                            count = nrows - 250 if nrows and nrows > 250 else "additional"
+                            lines.append(f"... ({count} more rows omitted)")
                             break
                         vals = []
-                        for cell in row:
-                            v = cell.value
-                            cv = ws_v[cell.coordinate].value
+                        for v, cv in zip(row, cached, strict=True):
                             if isinstance(v, str) and v.startswith("="):
                                 vals.append(f"{v} [={cv}]" if cv is not None else v)
                             else:
                                 vals.append("" if v is None else str(v))
                         if any(vals):
                             lines.append(f"R{r_idx}: " + " | ".join(vals))
-            finally:
-                wb_f.close()
-                wb_v.close()
+                            written += len(lines[-1])
+                            if written >= max_chars:
+                                return "\n".join(lines)[:max_chars], "xlsx_sheets_and_formulas"
             return "\n".join(lines)[:max_chars], "xlsx_sheets_and_formulas"
         except Exception as exc:  # noqa: BLE001
             return f"(XLSX extraction failed: {type(exc).__name__}: {exc})", "xlsx_error"
 
     if lower.endswith(".csv"):
-        text = raw.decode("utf-8", errors="replace")
-        rows = list(csv.reader(io.StringIO(text)))
-        preview = "\n".join(" | ".join(r) for r in rows[:300])
-        if len(rows) > 300:
-            preview += f"\n... ({len(rows) - 300} more CSV rows)"
+        lines = []
+        count = 0
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", errors="replace", newline="") as stream:
+            try:
+                for count, row in enumerate(csv.reader(stream), 1):
+                    if count <= 300:
+                        lines.append(" | ".join(row))
+            except csv.Error as exc:
+                return f"(CSV extraction failed: {exc})", "csv_error"
+        preview = "\n".join(lines)
+        if count > 300:
+            preview += f"\n... ({count - 300} more CSV rows)"
         return preview[:max_chars], "csv_rows"
 
     if b"\0" in raw[:8192]:
