@@ -20,6 +20,7 @@ from megas.adapters.base import EnvironmentAdapter
 from megas.context.fabric import EngineeringContextStore
 from megas.execution.roles import ROLES
 from megas.models.provider import (
+    LOCAL_BRIDGE_REQUEST_LIMIT,
     ModelCutOff,
     ModelOutOfTime,
     ModelProvider,
@@ -45,9 +46,9 @@ class MegasPhysicalRuntime:
     """Autonomous engineering execution engine.
 
     Set max_replies or MEGAS_MAX_REPLIES for a capped model bridge. One reply
-    is one call to provider.complete, including timeouts. HTTP retries inside
-    the provider are separate. Without an explicit cap only role and wall
-    clock limits apply.
+    normally counts one call to provider.complete. The local CLI bridge has
+    a separate request ceiling that also counts HTTP retries. Other providers
+    keep the original role and wall-clock limits unless explicitly capped.
     """
 
     def __init__(
@@ -78,10 +79,14 @@ class MegasPhysicalRuntime:
             max_replies = int(os.environ["MEGAS_MAX_REPLIES"])
         if max_replies is not None and (type(max_replies) is not int or max_replies < 1):
             raise ValueError("max_replies must be a positive integer")
+        self.local_bridge = getattr(provider, "local_bridge", False) is True
+        if self.local_bridge:
+            max_replies = min(max_replies or LOCAL_BRIDGE_REQUEST_LIMIT, LOCAL_BRIDGE_REQUEST_LIMIT)
         self.max_replies = max_replies
         self.replies_used = 0
         self._direct_mode = False
         self.tools = ToolRegistry(adapter, self.resolver, self.context, self.plan, self.verifier)
+        self.tools.inline_schemas_only = self.local_bridge
         self.mcp_note = ""
         self.stage_history: list[str] = []
 
@@ -144,23 +149,35 @@ class MegasPhysicalRuntime:
         offered = {tool["function"]["name"] for tool in role_tools}
         self.loop_detector.reset()
         turn_limit = self._turn_limit(role_id)
+        ceiling = self.replies_used + turn_limit
+
+        def charge_request() -> bool:
+            if self.replies_used >= ceiling:
+                raise ModelOutOfTime("Step request budget reached")
+            self.replies_used += 1
+            return self.replies_used < ceiling
+
+        transport = {"charge_request": charge_request} if self.local_bridge else {}
         stalled_turns = 0
         nudges = 0
         head = ""
         for turn in range(turn_limit):
+            if self.replies_used >= ceiling:
+                return head
             left = self.adapter.time_left()
             if left is not None and left <= 5.0:
                 return head
             time_wrap = left is not None and left <= wrap_up_at_remaining + 5.0
             # With only one execution turn, allow a final batch of writes.
-            last_turn = turn + 1 == turn_limit and (turn > 0 or read_only)
+            last_turn = self.replies_used + 1 == ceiling and (turn > 0 or read_only)
             wrap_up = time_wrap or last_turn or stalled_turns >= 2
             if wrap_up and messages[-1:] != [WRAP_UP_PROMPT]:
                 messages.append(dict(WRAP_UP_PROMPT))
             # A wrap-up may borrow only a short response window from the next role.
             reserve = 0.0 if left is None else (max(5.0, left - 15.0) if time_wrap else wrap_up_at_remaining)
             try:
-                self.replies_used += 1
+                if not self.local_bridge:
+                    charge_request()
                 reply = await self.provider.complete(
                     messages,
                     role_tools,
@@ -169,6 +186,7 @@ class MegasPhysicalRuntime:
                     reserve_sec=reserve,
                     on_log=self.adapter.log,
                     on_usage=self.adapter.usage,
+                    **transport,
                 )
             except (ModelCutOff, ModelOutOfTime) as exc:
                 await self.adapter.log(f"{role_id} stopped cleanly: {exc}")
@@ -231,7 +249,7 @@ class MegasPhysicalRuntime:
                     "content": "Loop guard triggered due to repeated identical calls or lack of progress. Switch approach or finalize with current evidence.",
                 })
             left = self.adapter.time_left()
-            remaining = turn_limit - turn - 1
+            remaining = ceiling - self.replies_used
             hints = [f"{remaining} replies left in step (last is summary)"]
             if left is not None:
                 hints.append(f"{max(0, int(left - wrap_up_at_remaining))} seconds")
@@ -261,6 +279,8 @@ class MegasPhysicalRuntime:
         # Step 1-2: Intake & MCP discovery
         self._init_lifecycle_graph(instruction)
         self.mcp_note = await self.tools.discover_mcp()
+        if self.local_bridge:
+            self.mcp_note += "\nUse at most 16 function calls per reply. Follow the smaller role budget when shown."
         self.plan.mark_status("intake", "completed", evidence_ref=f"mcp_tools:{len(self.tools.mcp_tools)}")
         self._record_stage("intake_completed")
 

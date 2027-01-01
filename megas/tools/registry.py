@@ -27,6 +27,20 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOTAL_TOOLS = 128
 
 
+def _needs_schema_references(schema: Any) -> bool:
+    """The local CLI transport accepts only inline JSON schemas."""
+    pending = [schema]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, dict):
+            if any(key in part for key in ("$ref", "$dynamicRef", "$recursiveRef", "$id")):
+                return True
+            pending.extend(part.values())
+        elif isinstance(part, list):
+            pending.extend(part)
+    return False
+
+
 def clip_text(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
     if len(text) <= limit:
         return text
@@ -107,6 +121,7 @@ class ToolRegistry:
         self.finish_margin_sec = finish_margin_sec
         self.mcp_tools: dict[str, tuple[StreamableMCPClient, dict[str, Any]]] = {}
         self.tool_defs = core_tool_defs()
+        self.inline_schemas_only = False
         self.files_written: list[str] = []
         # A command can fail before producing all its declared files. Keep
         # expectations separate from successful writes for checkpoint accuracy.
@@ -194,7 +209,8 @@ class ToolRegistry:
             }
             for name, (_, t) in self.mcp_tools.items()
         ]
-        if len(json.dumps(funcs)) <= DIRECT_MCP_CHARS and len(self.tool_defs) + len(funcs) <= MAX_TOTAL_TOOLS:
+        needs_wrapper = self.inline_schemas_only and _needs_schema_references(funcs)
+        if not needs_wrapper and len(json.dumps(funcs)) <= DIRECT_MCP_CHARS and len(self.tool_defs) + len(funcs) <= MAX_TOTAL_TOOLS:
             self.tool_defs.extend(funcs)
             return "\nTask MCP tools are directly available as <server>__<tool>."
         self.tool_defs.extend([

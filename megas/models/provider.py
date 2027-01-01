@@ -18,11 +18,17 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
-from typing import Any
+from typing import Any, Callable
 
 import openai
 
 from megas.recovery.retry_gate import RetryGate
+
+# Only the local preparation adapter selects this exact provider/model pair.
+# Its bridge accepts 64 solver claims. Retain four slots for requests outside
+# the runtime's control, such as gateway readiness checks and proxy retries.
+LOCAL_BRIDGE_API = "openai-compatible/amretra-agent"
+LOCAL_BRIDGE_REQUEST_LIMIT = 64 - 4
 
 APPROVED_GOOGLE_CLOUD_MODELS: dict[str, dict[str, Any]] = {
     "gemini-4-argon": {"family": "gemini", "default_effort": "high", "efforts": ("low", "medium", "high"), "context": 1_048_576, "max_output": 65_536},
@@ -350,6 +356,7 @@ class ModelProvider:
     ):
         self.model_api = os.environ.get("MODEL_API", "")
         self.model_name = model_name or os.environ.get("MODEL_NAME", "")
+        self.local_bridge = self.model_api == LOCAL_BRIDGE_API and self.model_name == "amretra-agent"
         self.base_url = base_url if base_url is not None else os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
         self.api_key = api_key if api_key is not None else (os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "none")
         spec = APPROVED_GOOGLE_CLOUD_MODELS.get(self.model_name, {})
@@ -409,12 +416,16 @@ class ModelProvider:
         reserve_sec: float = 120.0,
         on_log: Any = None,
         on_usage: Any = None,
+        charge_request: Callable[[], bool] | None = None,
     ) -> ModelReply:
         """Stream one completion with backoff retries, 400 parameter adaptation, and compaction."""
         self.retry_gate.success()
         while True:
             left = time_left_fn() if time_left_fn else None
             call_timeout = None if left is None else max(5.0, left - reserve_sec)
+            # Charge each outbound attempt, including adaptation and backoff
+            # retries. A False return means this is the last available attempt.
+            may_retry = charge_request() if charge_request else True
             try:
                 reply = await self._stream_once(messages, tools, tool_choice=tool_choice, timeout=call_timeout)
                 if reply.finish is None:
@@ -432,6 +443,8 @@ class ModelProvider:
                 msg = str(exc)
                 if exc.status_code == 400:
                     if self._remedy_400(msg, messages):
+                        if not may_retry:
+                            raise ModelOutOfTime("No bridge requests left in this step") from None
                         if on_log:
                             await on_log(f"model 400 adapted: {msg[:180]}")
                         continue
@@ -447,6 +460,8 @@ class ModelProvider:
                 category = "stream_cut"
                 err_text = str(exc)
 
+            if not may_retry:
+                raise ModelOutOfTime("No bridge requests left in this step")
             if self.retry_gate.exhausted():
                 raise RuntimeError(f"Model retries exhausted ({category}): {err_text}")
             delay = self.retry_gate.fail(category)
