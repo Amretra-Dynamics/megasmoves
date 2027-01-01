@@ -159,6 +159,7 @@ class MegasPhysicalRuntime:
 
         transport = {"charge_request": charge_request} if self.local_bridge else {}
         stalled_turns = 0
+        delivery_reminder = False
         nudges = 0
         head = ""
         for turn in range(turn_limit):
@@ -170,7 +171,18 @@ class MegasPhysicalRuntime:
             time_wrap = left is not None and left <= wrap_up_at_remaining + 5.0
             # With only one execution turn, allow a final batch of writes.
             last_turn = self.replies_used + 1 == ceiling and (turn > 0 or read_only)
-            wrap_up = time_wrap or last_turn or stalled_turns >= 2
+            # Keep the last execution slot writable for declared outputs.
+            # Shell-generated files may exist without a recorded write yet.
+            needs_delivery = role_id == "execution_specialist" and not read_only and any(
+                path not in self.tools.files_written for path in self.tools.artifact_requirements
+            )
+            wrap_up = time_wrap or (last_turn and not needs_delivery) or stalled_turns >= 2
+            if last_turn and needs_delivery and not wrap_up and not delivery_reminder:
+                messages.append({
+                    "role": "user",
+                    "content": "Last execution turn. Batch outstanding required writes or verify files already "
+                               "produced by scripts. Preserve valid work. Report gaps rather than inventing data.",
+                })
             if wrap_up and messages[-1:] != [WRAP_UP_PROMPT]:
                 messages.append(dict(WRAP_UP_PROMPT))
             # A wrap-up may borrow only a short response window from the next role.
@@ -200,6 +212,16 @@ class MegasPhysicalRuntime:
             text = (head + reply.text).strip()
             if set_final and text and hasattr(self.adapter, "final_message"):
                 setattr(self.adapter, "final_message", text)
+            if (needs_delivery and not wrap_up and not delivery_reminder and not reply.calls
+                    and text and reply.finish != "length" and self.replies_used < ceiling):
+                delivery_reminder = True
+                messages.append({
+                    "role": "user",
+                    "content": "Some declared outputs lack a confirmed write. Verify any already generated "
+                               "and save outstanding results at the requested paths now if supported by evidence. "
+                               "If blocked, explain the gap. Do not create placeholders.",
+                })
+                continue
             if wrap_up or not reply.calls:
                 if wrap_up or (text and reply.finish != "length") or nudges >= MAX_EMPTY_NUDGES:
                     return text
@@ -250,7 +272,7 @@ class MegasPhysicalRuntime:
                 })
             left = self.adapter.time_left()
             remaining = ceiling - self.replies_used
-            hints = [f"{remaining} replies left in step (last is summary)"]
+            hints = [f"{remaining} replies left in step"]
             if left is not None:
                 hints.append(f"{max(0, int(left - wrap_up_at_remaining))} seconds")
             if role_id == "execution_specialist":
