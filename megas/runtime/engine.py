@@ -10,6 +10,7 @@ ExecutionCheckpoint, and VerificationReport.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import uuid
 from typing import Any
@@ -41,7 +42,13 @@ MAX_TURNS_PER_STEP = 80
 
 
 class MegasPhysicalRuntime:
-    """Environment-agnostic autonomous engineering execution engine."""
+    """Autonomous engineering execution engine.
+
+    Set max_replies or MEGAS_MAX_REPLIES for a capped model bridge. One reply
+    is one call to provider.complete, including timeouts. HTTP retries inside
+    the provider are separate. Without an explicit cap only role and wall
+    clock limits apply.
+    """
 
     def __init__(
         self,
@@ -52,6 +59,7 @@ class MegasPhysicalRuntime:
         checkpoint_path: str | Path | None = None,
         max_repair_rounds: int = MAX_REPAIR_ROUNDS,
         max_turns_per_step: int = MAX_TURNS_PER_STEP,
+        max_replies: int | None = None,
         environment_name: str = "ple",
     ):
         self.mission_id = f"mission_{uuid.uuid4().hex[:12]}"
@@ -66,6 +74,13 @@ class MegasPhysicalRuntime:
         self.loop_detector = ProgressLoopDetector()
         self.max_repair_rounds = max_repair_rounds
         self.max_turns_per_step = max_turns_per_step
+        if max_replies is None and os.environ.get("MEGAS_MAX_REPLIES"):
+            max_replies = int(os.environ["MEGAS_MAX_REPLIES"])
+        if max_replies is not None and (type(max_replies) is not int or max_replies < 1):
+            raise ValueError("max_replies must be a positive integer")
+        self.max_replies = max_replies
+        self.replies_used = 0
+        self._direct_mode = False
         self.tools = ToolRegistry(adapter, self.resolver, self.context, self.plan, self.verifier)
         self.mcp_note = ""
         self.stage_history: list[str] = []
@@ -98,6 +113,24 @@ class MegasPhysicalRuntime:
         for nid, obj, disc, deps in steps:
             self.plan.add_node(EngineeringTaskNode(id=nid, objective=obj, discipline=disc, dependencies=deps))
 
+    def _turn_limit(self, role_id: str) -> int:
+        """Carry unused replies forward while reserving review and repair capacity."""
+        if self.max_replies is None:
+            return self.max_turns_per_step
+        limit = self.max_replies
+        if self._direct_mode:
+            # A small budget goes to producing and checking the deliverables first.
+            reserve = 2 if limit >= 6 and self.max_repair_rounds and "execution_completed" not in self.stage_history else 0
+        elif role_id == "execution_specialist" and "execution_completed" in self.stage_history:
+            reserve = 2  # recheck and final reconciliation
+        elif role_id == "verification_engineer" and any(s.startswith("repair_round_") for s in self.stage_history):
+            reserve = 1
+        elif role_id == "final_reviewer":
+            reserve = 0
+        else:
+            reserve = int(limit * ROLES[role_id].time_share_end)
+        return max(0, min(self.max_turns_per_step, limit - self.replies_used - reserve))
+
     async def _run_role_loop(
         self,
         role_id: str,
@@ -109,19 +142,25 @@ class MegasPhysicalRuntime:
     ) -> str:
         role_tools = self.tools.defs_for_role(read_only=read_only)
         offered = {tool["function"]["name"] for tool in role_tools}
-        self.loop_detector.mark_progress()
+        self.loop_detector.reset()
+        turn_limit = self._turn_limit(role_id)
+        stalled_turns = 0
         nudges = 0
         head = ""
-        for _turn in range(self.max_turns_per_step):
+        for turn in range(turn_limit):
             left = self.adapter.time_left()
             if left is not None and left <= 5.0:
                 return head
-            wrap_up = left is not None and left <= wrap_up_at_remaining + 5.0
+            time_wrap = left is not None and left <= wrap_up_at_remaining + 5.0
+            # With only one execution turn, allow a final batch of writes.
+            last_turn = turn + 1 == turn_limit and (turn > 0 or read_only)
+            wrap_up = time_wrap or last_turn or stalled_turns >= 2
             if wrap_up and messages[-1:] != [WRAP_UP_PROMPT]:
                 messages.append(dict(WRAP_UP_PROMPT))
             # A wrap-up may borrow only a short response window from the next role.
-            reserve = 0.0 if left is None else (max(5.0, left - 15.0) if wrap_up else wrap_up_at_remaining)
+            reserve = 0.0 if left is None else (max(5.0, left - 15.0) if time_wrap else wrap_up_at_remaining)
             try:
+                self.replies_used += 1
                 reply = await self.provider.complete(
                     messages,
                     role_tools,
@@ -137,6 +176,9 @@ class MegasPhysicalRuntime:
             parsed_args = [parse_tool_arguments(c) for c in reply.calls.values()]
             if reply.text or reply.calls:
                 messages.append(reply.to_message())
+            if wrap_up and reply.calls:
+                for call in reply.calls.values():
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": "error: step closed"})
             text = (head + reply.text).strip()
             if set_final and text and hasattr(self.adapter, "final_message"):
                 setattr(self.adapter, "final_message", text)
@@ -156,7 +198,7 @@ class MegasPhysicalRuntime:
                 continue
             nudges = 0
             head = ""
-            stall_triggered = False
+            stalled_calls = 0
             for call, args in zip(reply.calls.values(), parsed_args):
                 canon = json.dumps(args, sort_keys=True) if isinstance(args, dict) else str(args)
                 left = self.adapter.time_left()
@@ -175,20 +217,31 @@ class MegasPhysicalRuntime:
                 progress = not result.startswith("error:") and (
                     call["name"] != "bash" or result.startswith("exit code 0\n")
                 )
-                loop_state = self.loop_detector.record_call(call["name"], canon, made_progress=progress)
+                # Polling the same operation can yield legitimately new measurements.
+                loop_state = self.loop_detector.record_call(call["name"], canon + "\n" + result, made_progress=progress)
                 if loop_state["stalled"]:
-                    stall_triggered = True
+                    stalled_calls += 1
                     result += f"\n[LOOP GUARD: {loop_state['reason']} Change strategy, verify current files, or conclude.]"
                     await self.adapter.log(f"loop guard triggered in {role_id}: {loop_state['reason']}")
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-            if stall_triggered:
+            stalled_turns = stalled_turns + 1 if stalled_calls == len(reply.calls) else 0
+            if stalled_calls:
                 messages.append({
                     "role": "user",
                     "content": "Loop guard triggered due to repeated identical calls or lack of progress. Switch approach or finalize with current evidence.",
                 })
             left = self.adapter.time_left()
+            remaining = turn_limit - turn - 1
+            hints = [f"{remaining} replies left in step (last is summary)"]
             if left is not None:
-                messages[-1]["content"] += f"\n[{max(0, int((left - wrap_up_at_remaining) // 60))} min left in step]"
+                hints.append(f"{max(0, int(left - wrap_up_at_remaining))} seconds")
+            if role_id == "execution_specialist":
+                pending = [p for p in self.tools.artifact_requirements if p not in self.tools.files_written]
+                if pending:
+                    hints.append(f"{len(pending)} outputs awaiting write or verification: {pending[:6]}"[:600])
+                if remaining <= 3:
+                    hints.append("Prioritize finishing all required files. Batch remaining writes and checks now.")
+            messages[-1]["content"] += "\n[" + " | ".join(hints) + "]"
             self.provider.compact_messages(messages)
         return head
 
@@ -202,7 +255,8 @@ class MegasPhysicalRuntime:
 
         def has_time(wrap_up_at: float) -> bool:
             left = self.adapter.time_left()
-            return left is None or (left - wrap_up_at) >= MIN_STEP_SEC
+            replies_available = self.max_replies is None or self.replies_used < self.max_replies
+            return replies_available and (left is None or (left - wrap_up_at) >= MIN_STEP_SEC)
 
         # Step 1-2: Intake & MCP discovery
         self._init_lifecycle_graph(instruction)
@@ -211,7 +265,10 @@ class MegasPhysicalRuntime:
         self._record_stage("intake_completed")
 
         # Short-budget fast path: for tiny tasks (e.g., smoke tests with < 600s) use direct execution + deterministic verification
-        direct_mode = total_time is not None and total_time < 600.0
+        direct_mode = (total_time is not None and total_time < 600.0) or (
+            self.max_replies is not None and self.max_replies < 12
+        )
+        self._direct_mode = direct_mode
         finish_margin = FINAL_MARGIN_SEC if total_time is None else min(FINAL_MARGIN_SEC, total_time * 0.15)
         self.tools.finish_margin_sec = finish_margin
 
@@ -251,6 +308,8 @@ class MegasPhysicalRuntime:
         exec_prompt = instruction
         if brief or plan_text:
             exec_prompt += f"\n\n## Project Analysis\n{brief}\n\n## Engineering Plan\n{plan_text}"
+        if self.tools.artifact_requirements:
+            exec_prompt += f"\n\n## Planned deliverables\n{list(self.tools.artifact_requirements)}"
         exec_msgs = [
             {"role": "system", "content": exec_role.system_prompt.format(workdir=self.adapter.workdir, mcp_note=self.mcp_note)},
             {"role": "user", "content": exec_prompt},
@@ -281,7 +340,7 @@ class MegasPhysicalRuntime:
                 review_reserve = max(finish_margin, until_share(ver_role.time_share_end))
                 if round_idx or not has_time(review_reserve):
                     review_reserve = finish_margin
-                if not has_time(review_reserve):
+                if not has_time(review_reserve) or not self._turn_limit("verification_engineer"):
                     self.verifier.independent_review_verdict = "UNCERTAIN"
                     self.verifier.independent_review_notes = "No time for independent review of latest outputs."
                     break
@@ -313,7 +372,7 @@ class MegasPhysicalRuntime:
             failures.extend(c for c in self.verifier.checks if c.status == "uncertain" and c.hard_constraint)
             if not failures and (direct_mode or self.verifier.independent_review_verdict == "PASS"):
                 break
-            if round_idx == repair_limit or not has_time(finish_margin):
+            if round_idx == repair_limit or not has_time(finish_margin) or not self._turn_limit("execution_specialist"):
                 break
 
             gaps = {c.check_id for c in failures}
@@ -357,7 +416,7 @@ class MegasPhysicalRuntime:
         self._record_stage("verification_completed")
 
         # Step 13-14: Final Reviewer reconciliation (when time permits and not trivial direct mode)
-        final = summary or getattr(self.adapter, "final_message", "")
+        final = summary or getattr(self.adapter, "final_message", "") or ""
         if not direct_mode and self.tools.verification_paths and has_time(finish_margin):
             rev_role = ROLES["final_reviewer"]
             rev_msgs = [
@@ -381,6 +440,19 @@ class MegasPhysicalRuntime:
         # Final reviewers can request extra checks on a declared deliverable.
         self._record_verification_status()
         status = self.verifier.overall_status()
+        # A terse model PASS must not conceal a failed or missing deliverable.
+        # Also return useful evidence when the last reply was a batch of writes.
+        if status != "passed" and final.strip("*_. \r\n\t").upper() in ("", "PASS", "PASSED", "VERIFIED", "COMPLETE"):
+            open_checks = [
+                f"{c.check_id} ({c.status})" for c in self.verifier.checks
+                if c.status in ("failed", "uncertain")
+            ]
+            details = ", ".join(open_checks[:6]) or self.verifier.independent_review_notes[:500]
+            final = f"Verification {status}. {details}".strip()
+        elif not final and self.tools.files_written:
+            final = "Files checked: " + ", ".join(self.tools.files_written)
+        if final and hasattr(self.adapter, "final_message"):
+            setattr(self.adapter, "final_message", final)
         self.plan.mark_status("complete", "completed" if status == "passed" else "blocked", evidence_ref=f"overall:{status}")
         self._record_stage("completed" if status == "passed" else f"verification_{status}")
         return final

@@ -20,7 +20,7 @@ from megas.context.fabric import EngineeringContextStore
 from megas.context.policy import frame_untrusted_evidence, redact_secrets, validate_command_safety
 from megas.planning.task_graph import EngineeringTaskGraph, EngineeringTaskNode
 from megas.vendor.mcp_validation import validate_tool_arguments
-from megas.verification.engine import VerificationReport, verify_artifact_bytes
+from megas.verification.engine import NumericBound, VerificationReport, verify_artifact_bytes
 
 MAX_TOOL_RESULT_CHARS = 30_000
 DIRECT_MCP_CHARS = 40_000
@@ -69,11 +69,16 @@ def core_tool_defs() -> list[dict[str, Any]]:
                   category={"type": "string"}, data={"type": "object"}, source_ref={"type": "string"}, status={"type": "string"}),
         _tool_def("context_query", "Retrieve matching recorded facts and indexed project excerpts around a phrase or engineering term.", ["query"],
                   query={"type": "string"}, max_items={"type": "integer"}),
-        _tool_def("plan_update", "Add/update a node or record evidence status in the engineering task graph.", ["action", "node_id"],
-                  action={"type": "string", "enum": ["add", "status", "snapshot"]}, node_id={"type": "string"},
+        _tool_def("plan_update", "Manage engineering tasks. Use outputs on node execute to register all required final file paths before drafting. The add action also accepts expected_outputs.", ["action", "node_id"],
+                  action={"type": "string", "enum": ["add", "outputs", "status", "snapshot"]}, node_id={"type": "string"},
+                  expected_outputs={"type": "array", "items": {"type": "string"}, "maxItems": 128},
                   objective={"type": "string"}, discipline={"type": "string"}, dependencies={"type": "array", "items": {"type": "string"}},
                   status={"type": "string"}, evidence_ref={"type": "string"}, failure_note={"type": "string"}),
-        _tool_def("verify_artifact", "Register a final deliverable for rechecking, then read and validate it. Required sections apply to text, Markdown, PDF and DOCX.", ["path"],
+        _tool_def("verify_artifact", "Register and validate a deliverable. Sections apply to text, Markdown, PDF and DOCX. For JSON, numeric_bounds checks inclusive limits at JSON pointers (e.g. /samples/0). All registered checks persist through repairs.", ["path"],
+                  numeric_bounds={"type": "array", "maxItems": 128, "items": {
+                      "type": "object", "required": ["pointer"], "properties": {
+                          "pointer": {"type": "string"}, "minimum": {"type": "number"}, "maximum": {"type": "number"},
+                      }}},
                   path={"type": "string"}, required_sections={"type": "array", "items": {"type": "string"}}),
     ]
 
@@ -106,8 +111,9 @@ class ToolRegistry:
         # A command can fail before producing all its declared files. Keep
         # expectations separate from successful writes for checkpoint accuracy.
         self.artifact_requirements: dict[str, tuple[str, ...]] = {}
+        self.numeric_requirements: dict[str, tuple[NumericBound, ...]] = {}
         # Per-mission, one version per path. Never retain the original bytes.
-        self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], list[VerificationCheck]]] = {}
+        self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], tuple[NumericBound, ...], list[VerificationCheck]]] = {}
 
     def _container_path(self, path: str) -> str:
         return posixpath.normpath(posixpath.join(self.adapter.workdir, path))
@@ -143,12 +149,13 @@ class ToolRegistry:
             # bytes every time, reusing only the expensive parse of equal bytes.
             digest = hashlib.sha256(raw).digest()
             requirements = self.artifact_requirements.get(path, ())
+            bounds = self.numeric_requirements.get(path, ())
             cached = self._artifact_results.get(path)
-            if cached is not None and cached[:2] == (digest, requirements):
-                checks = list(cached[2])
+            if cached is not None and cached[:3] == (digest, requirements, bounds):
+                checks = list(cached[3])
             else:
-                checks = verify_artifact_bytes(path, raw, required_sections=requirements)
-                self._artifact_results[path] = (digest, requirements, list(checks))
+                checks = verify_artifact_bytes(path, raw, required_sections=requirements, numeric_bounds=bounds)
+                self._artifact_results[path] = (digest, requirements, bounds, list(checks))
         if replace:
             self.verifier.checks = [
                 c for c in self.verifier.checks if c.check_id.rpartition(":")[0] != f"artifact:{path}"
@@ -312,10 +319,18 @@ class ToolRegistry:
             if name == "verify_artifact":
                 cpath = self._container_path(self._string_list([args["path"]], "path")[0])
                 sections = self._string_list(args.get("required_sections", []), "required_sections")
+                specs = args.get("numeric_bounds", [])
+                if not isinstance(specs, list) or len(specs) > 128:
+                    raise ValueError("numeric_bounds must be an array of up to 128 limits")
+                if specs and not cpath.lower().endswith(".json"):
+                    raise ValueError("numeric_bounds requires a JSON file")
+                bounds = tuple(NumericBound.parse(item) for item in specs)
+                prior_bounds = self.numeric_requirements.get(cpath, ())
+                self.numeric_requirements[cpath] = tuple(dict.fromkeys([*prior_bounds, *bounds]))
                 previous = self.artifact_requirements.get(cpath, ())
                 self.artifact_requirements[cpath] = tuple(dict.fromkeys([*previous, *sections]))
                 checks = await self.check_artifact(cpath)
-                return json.dumps([c.to_dict() for c in checks], indent=2)
+                return clip_text(json.dumps([c.to_dict() for c in checks]))
             return f"error: unknown tool {name!r}"
         except (PLEProtocolError, MCPError, KeyError, TypeError, ValueError, FileNotFoundError, PermissionError) as exc:
             return f"error: {type(exc).__name__}: {exc}"
@@ -324,14 +339,26 @@ class ToolRegistry:
         action = args.get("action")
         if action == "snapshot":
             return json.dumps(self.plan.snapshot(), indent=2)
-        if action == "add":
-            node = EngineeringTaskNode(
-                id=args["node_id"],
-                objective=args["objective"],
-                discipline=args.get("discipline", "common"),
-                dependencies=list(args.get("dependencies") or []),
-            )
-            self.plan.add_node(node)
+        if action in ("add", "outputs"):
+            paths = self._string_list(args.get("expected_outputs", []), "expected_outputs")
+            outputs = list(dict.fromkeys(self._container_path(path) for path in paths))
+            if action == "add":
+                node = EngineeringTaskNode(
+                    id=args["node_id"],
+                    objective=args["objective"],
+                    discipline=args.get("discipline", "common"),
+                    dependencies=list(args.get("dependencies") or []),
+                    expected_outputs=outputs,
+                )
+                self.plan.add_node(node)
+            else:
+                if not outputs:
+                    raise ValueError("outputs requires expected_outputs")
+                node = self.plan.nodes[args["node_id"]]
+                node.expected_outputs = list(dict.fromkeys([*node.expected_outputs, *outputs]))
+                self.plan.persist()
+            for path in outputs:
+                self.artifact_requirements.setdefault(path, ())
             return json.dumps(node.to_dict(), indent=2)
         if action == "status":
             self.plan.mark_status(

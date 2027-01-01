@@ -21,7 +21,8 @@ import csv
 import io
 import json
 import math
-from typing import Any, Sequence
+import re
+from typing import Any, NamedTuple, Sequence
 import zipfile
 
 import yaml
@@ -286,7 +287,58 @@ def _verify_zip(path: str, raw: bytes) -> VerificationCheck:
     return VerificationCheck(check_id, "artifact", "passed", f"ZIP integrity OK ({len(files)} files, {inspected} JSON/CSV checked)", True)
 
 
-def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[str] = ()) -> list[VerificationCheck]:
+class NumericBound(NamedTuple):
+    """An inclusive range for one value in a delivered JSON document."""
+    pointer: str
+    minimum: int | float | None
+    maximum: int | float | None
+
+    @classmethod
+    def parse(cls, spec: Any) -> NumericBound:
+        if not isinstance(spec, dict) or set(spec) - {"pointer", "minimum", "maximum"}:
+            raise ValueError("Each bound requires a JSON pointer and minimum, maximum or both")
+        pointer = spec.get("pointer")
+        if not isinstance(pointer, str) or len(pointer) > 512 or not re.fullmatch(r"(?:/(?:[^~]|~[01])*)?", pointer):
+            raise ValueError("Expected a JSON pointer such as /results/0/load")
+        for field in ("minimum", "maximum"):
+            if field in spec and not _is_number(spec[field]):
+                raise ValueError(f"{field} must be a finite number")
+        low, high = spec.get("minimum"), spec.get("maximum")
+        if low is None and high is None:
+            raise ValueError("Supply minimum, maximum or both")
+        if low is not None and high is not None and high < low:
+            raise ValueError("maximum must be at least minimum")
+        return cls(pointer, low, high)
+
+    def check(self, path: str, index: int, document: Any) -> VerificationCheck:
+        value = document
+        for token in self.pointer.split("/")[1:]:
+            key = token.replace("~1", "/").replace("~0", "~")
+            if isinstance(value, dict):
+                value = value.get(key)
+            elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", key) and int(key) < len(value):
+                value = value[int(key)]
+            else:
+                value = None
+                break
+        actual = value if _is_number(value) else None
+        ok = (actual is not None and (self.minimum is None or actual >= self.minimum)
+              and (self.maximum is None or actual <= self.maximum))
+        limits = f"[{self.minimum if self.minimum is not None else '-inf'}, {self.maximum if self.maximum is not None else 'inf'}]"
+        return VerificationCheck(
+            f"artifact:{path}:bound_{index}", "artifact", "passed" if ok else "failed",
+            f"{self.pointer or '(root)'} expected {limits}, found {actual if actual is not None else 'missing or nonnumeric'}",
+            True, limits, actual,
+        )
+
+
+def _is_number(value: Any) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
+def verify_artifact_bytes(
+    path: str, raw: bytes, *, required_sections: Sequence[str] = (), numeric_bounds: Sequence[NumericBound] = (),
+) -> list[VerificationCheck]:
     """Inspect deliverable bytes according to format and verify structural/formula integrity."""
     checks: list[VerificationCheck] = []
     if len(raw) == 0:
@@ -296,8 +348,9 @@ def verify_artifact_bytes(path: str, raw: bytes, *, required_sections: Sequence[
     lower = path.lower()
     try:
         if lower.endswith(".json"):
-            json.loads(raw.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float)
+            document = json.loads(raw.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float)
             checks.append(VerificationCheck(f"artifact:{path}:parse", "artifact", "passed", "Valid UTF-8 JSON", True))
+            checks.extend(bound.check(path, index, document) for index, bound in enumerate(numeric_bounds))
         elif lower.endswith((".yaml", ".yml")):
             yaml.safe_load(raw.decode("utf-8"))
             checks.append(VerificationCheck(f"artifact:{path}:parse", "artifact", "passed", "Valid YAML", True))

@@ -96,6 +96,11 @@ class ProgressLoopDetector:
         self._call_history: list[str] = []
         self._turns_since_progress = 0
 
+    def reset(self) -> None:
+        """Start a fresh role. Independent reviewers legitimately repeat inspections."""
+        self._call_history.clear()
+        self.mark_progress()
+
     def record_call(self, tool_name: str, canonical_args: str, *, made_progress: bool = False) -> dict[str, Any]:
         sig = hashlib.sha256(f"{tool_name}:{canonical_args}".encode("utf-8")).hexdigest()[:16]
         self._call_history.append(sig)
