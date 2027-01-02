@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import posixpath
 import re
 from typing import Any
+import zipfile
 
 from engineering.common.evidence import VerificationCheck
 from matterpkg.resolver.resolver import EngineeringResolver
@@ -20,7 +22,14 @@ from megas.context.fabric import EngineeringContextStore
 from megas.context.policy import frame_untrusted_evidence, redact_secrets, validate_command_safety
 from megas.planning.task_graph import EngineeringTaskGraph, EngineeringTaskNode
 from megas.vendor.mcp_validation import validate_tool_arguments
-from megas.verification.engine import NumericBound, VerificationReport, verify_artifact_bytes
+from megas.verification.engine import (
+    NumericBound,
+    VerificationReport,
+    load_citation_register_rows,
+    verify_artifact_bytes,
+    verify_citation_register,
+    verify_xlsx_against_template,
+)
 
 MAX_TOOL_RESULT_CHARS = 30_000
 DIRECT_MCP_CHARS = 40_000
@@ -83,21 +92,29 @@ def core_tool_defs() -> list[dict[str, Any]]:
                   category={"type": "string"}, data={"type": "object"}, source_ref={"type": "string"}, status={"type": "string"}),
         _tool_def("context_query", "Retrieve matching recorded facts and indexed project excerpts around a phrase or engineering term.", ["query"],
                   query={"type": "string"}, max_items={"type": "integer"}),
+        _tool_def("mark_document", "Classify a project document's revision/asset scope in context inventory so citation checks catch superseded or other-asset references.", ["path", "status"],
+                  path={"type": "string"}, status={"type": "string", "enum": ["unclassified", "governing", "superseded", "other_asset"]},
+                  superseded_by={"type": "string"}, asset_scope={"type": "string"}, note={"type": "string"}),
         _tool_def("plan_update", "Manage engineering tasks. Use outputs on node execute to register all required final file paths before drafting. The add action also accepts expected_outputs.", ["action", "node_id"],
                   action={"type": "string", "enum": ["add", "outputs", "status", "snapshot"]}, node_id={"type": "string"},
                   expected_outputs={"type": "array", "items": {"type": "string"}, "maxItems": 128},
                   objective={"type": "string"}, discipline={"type": "string"}, dependencies={"type": "array", "items": {"type": "string"}},
                   status={"type": "string"}, evidence_ref={"type": "string"}, failure_note={"type": "string"}),
-        _tool_def("verify_artifact", "Register and validate a deliverable. Sections apply to text, Markdown, PDF and DOCX. For JSON, numeric_bounds checks inclusive limits at JSON pointers (e.g. /samples/0). All registered checks persist through repairs.", ["path"],
+        _tool_def("verify_artifact", "Register and validate a deliverable. Sections apply to text, Markdown, PDF and DOCX. For JSON, numeric_bounds checks inclusive limits at JSON pointers (e.g. /samples/0). For XLSX/XLSM, optional template_path checks sheet and row-1 header coverage. All registered checks persist through repairs.", ["path"],
                   numeric_bounds={"type": "array", "maxItems": 128, "items": {
                       "type": "object", "required": ["pointer"], "properties": {
                           "pointer": {"type": "string"}, "minimum": {"type": "number"}, "maximum": {"type": "number"},
                       }}},
-                  path={"type": "string"}, required_sections={"type": "array", "items": {"type": "string"}}),
+                  path={"type": "string"}, required_sections={"type": "array", "items": {"type": "string"}},
+                  template_path={"type": "string"}),
+        _tool_def("verify_register", "Audit a citation/constraint register (CSV, JSON, XLSX, XLSM, or zip_member inside a ZIP) against governing indexed documents and clauses.", ["path"],
+                  path={"type": "string"}, zip_member={"type": "string"}, sheet={"type": "string"},
+                  document_column={"type": "string"}, clause_column={"type": "string"},
+                  min_precision={"type": "number"}),
     ]
 
 
-READ_ONLY_TOOL_NAMES = frozenset({"bash", "read_file", "list_files", "search_files", "matterpkg_list", "matterpkg_resolve", "matterpkg_run", "context_query", "verify_artifact"})
+READ_ONLY_TOOL_NAMES = frozenset({"bash", "read_file", "list_files", "search_files", "matterpkg_list", "matterpkg_resolve", "matterpkg_run", "context_query", "verify_artifact", "verify_register"})
 
 
 class ToolRegistry:
@@ -127,10 +144,14 @@ class ToolRegistry:
         # expectations separate from successful writes for checkpoint accuracy.
         self.artifact_requirements: dict[str, tuple[str, ...]] = {}
         self.numeric_requirements: dict[str, tuple[NumericBound, ...]] = {}
+        self.template_requirements: dict[str, str] = {}
+        self.register_requirements: dict[str, dict[str, Any]] = {}
         # Per-mission, one version per path. Never retain the original bytes.
-        self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], tuple[NumericBound, ...], list[VerificationCheck]]] = {}
+        self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], tuple[NumericBound, ...], str | None, bytes | None, list[VerificationCheck]]] = {}
         # Per-role deduplication for repeated read_file calls on unchanged bytes.
         self._role_read_cache: dict[str, tuple[str, int, str]] = {}
+        # Bounded cross-role cache of extracted text keyed by (sha256_bytes, byte_len).
+        self._extract_cache: dict[tuple[bytes, int], tuple[str, str]] = {}
 
     def reset_role_read_cache(self) -> None:
         """Reset per-role read deduplication so independent reviewers read afresh."""
@@ -150,6 +171,32 @@ class ToolRegistry:
         ):
             raise ValueError(f"{name} must be an array of up to 128 nonempty strings")
         return value
+
+    def _discover_template_for(self, path: str) -> tuple[str | None, bool]:
+        """Return `(template_path, explicit)` for an XLSX/XLSM deliverable if uniquely resolved."""
+        explicit = self.template_requirements.get(path)
+        if explicit:
+            return explicit, True
+        lower = path.lower()
+        if not lower.endswith((".xlsx", ".xlsm")):
+            return None, False
+        base_stem = posixpath.splitext(posixpath.basename(lower))[0].strip(" _-")
+        tpl_pat = re.compile(r"(?:^|[-_ ])template(?=$|[-_ ])")
+        if not base_stem or tpl_pat.search(base_stem):
+            return None, False
+        matches: list[str] = []
+        for candidate in self.context.inventory:
+            cand_lower = candidate.lower()
+            if candidate == path or not cand_lower.endswith((".xlsx", ".xlsm")):
+                continue
+            cand_stem = posixpath.splitext(posixpath.basename(cand_lower))[0]
+            if not tpl_pat.search(cand_stem):
+                continue
+            stripped = tpl_pat.sub("_", cand_stem).strip(" _-")
+            stripped = re.sub(r"_{2,}", "_", stripped)
+            if stripped == base_stem:
+                matches.append(candidate)
+        return (matches[0], False) if len(matches) == 1 else (None, False)
 
     async def check_artifact(self, path: str, *, replace: bool = True) -> list[VerificationCheck]:
         """Replace only this file's prior checks, including stale parse errors."""
@@ -171,18 +218,78 @@ class ToolRegistry:
             digest = hashlib.sha256(raw).digest()
             requirements = self.artifact_requirements.get(path, ())
             bounds = self.numeric_requirements.get(path, ())
+            template_path, template_explicit = self._discover_template_for(path)
+            tpl_raw: bytes | None = None
+            tpl_digest: bytes | None = None
+            tpl_err: VerificationCheck | None = None
+            if template_path:
+                try:
+                    tpl_raw = await self.adapter.read_file(template_path)
+                    tpl_digest = hashlib.sha256(tpl_raw).digest()
+                except Exception as exc:  # noqa: BLE001
+                    if template_explicit:
+                        tpl_err = VerificationCheck(
+                            f"artifact:{path}:template", "artifact", "uncertain",
+                            f"Could not read template {template_path} ({type(exc).__name__})", True,
+                        )
+                    template_path = None
             cached = self._artifact_results.get(path)
-            if cached is not None and cached[:3] == (digest, requirements, bounds):
-                checks = list(cached[3])
+            if tpl_err is None and cached is not None and cached[:5] == (digest, requirements, bounds, template_path, tpl_digest):
+                checks = list(cached[5])
             else:
                 checks = verify_artifact_bytes(path, raw, required_sections=requirements, numeric_bounds=bounds)
-                self._artifact_results[path] = (digest, requirements, bounds, list(checks))
+                if tpl_err is not None:
+                    checks.append(tpl_err)
+                elif template_path and tpl_raw is not None:
+                    checks.extend(verify_xlsx_against_template(path, raw, template_path, tpl_raw))
+                self._artifact_results[path] = (digest, requirements, bounds, template_path, tpl_digest, list(checks))
         if replace:
             self.verifier.checks = [
                 c for c in self.verifier.checks if c.check_id.rpartition(":")[0] != f"artifact:{path}"
             ]
         self.verifier.extend(checks)
         return checks
+
+    async def check_register(self, key: str, *, replace: bool = True) -> VerificationCheck:
+        """Load and audit a registered citation/constraint register against indexed docs."""
+        spec = self.register_requirements[key]
+        path = spec["path"]
+        zip_member = spec.get("zip_member")
+        check_id = f"register:{key}"
+        try:
+            data = await self.adapter.read_file(path)
+            target_name = path
+            if zip_member:
+                with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                    info = zf.getinfo(zip_member)
+                    if info.file_size > 8 * 1024**2:
+                        raise ValueError(f"zip member {zip_member!r} exceeds 8 MB limit")
+                    data = zf.read(info)
+                target_name = zip_member
+            rows, err = load_citation_register_rows(
+                target_name,
+                data,
+                sheet=spec.get("sheet"),
+                document_column=spec.get("document_column"),
+                clause_column=spec.get("clause_column"),
+            )
+            if err:
+                check = VerificationCheck(check_id, "requirements", "uncertain", f"Register audit skipped for {target_name}: {err}", True)
+            else:
+                base = verify_citation_register(rows, self.context, min_precision=spec["min_precision"])
+                check = VerificationCheck(
+                    check_id, base.category, base.status, base.summary,
+                    base.hard_constraint, base.expected, base.actual, base.unit, base.evidence_refs,
+                )
+        except Exception as exc:  # noqa: BLE001
+            check = VerificationCheck(
+                check_id, "requirements", "uncertain",
+                f"Could not audit register {key} ({type(exc).__name__})", True,
+            )
+        if replace:
+            self.verifier.checks = [c for c in self.verifier.checks if c.check_id != check_id]
+        self.verifier.add(check)
+        return check
 
     async def discover_mcp(self) -> str:
         for spec in self.adapter.mcp_servers:
@@ -295,14 +402,23 @@ class ToolRegistry:
             if name == "read_file":
                 cpath = self._container_path(str(args["path"]))
                 data = await self.adapter.read_file(cpath)
-                digest = hashlib.sha256(data).hexdigest()[:16]
+                raw_digest = hashlib.sha256(data).digest()
+                digest = raw_digest.hex()[:16]
                 prev = self._role_read_cache.get(cpath)
                 if prev is not None and prev[:2] == (digest, len(data)):
                     return (
                         f"[unchanged since earlier read in this role: path={cpath}, extracted={prev[2]}, "
                         f"bytes={len(data)}, sha256={digest}. Use context_query for targeted excerpts.]"
                     )
-                text, kind = extract_text_from_bytes(cpath, data)
+                cache_key = (raw_digest, len(data))
+                extracted = self._extract_cache.get(cache_key)
+                if extracted is None:
+                    text, kind = extract_text_from_bytes(cpath, data)
+                    if len(self._extract_cache) >= 32:
+                        self._extract_cache.pop(next(iter(self._extract_cache)))
+                    self._extract_cache[cache_key] = (text, kind)
+                else:
+                    text, kind = extracted
                 self.context.ingest_document(cpath, text, trust="untrusted_project_file")
                 self._role_read_cache[cpath] = (digest, len(data), kind)
                 header = f"[extracted={kind}, bytes={len(data)}]\n"
@@ -344,6 +460,19 @@ class ToolRegistry:
                 query = str(args["query"])
                 count = positive_int(args.get("max_items", 8), 8, 20)
                 return clip_text(json.dumps(self.context.query(query, max_items=count), ensure_ascii=False))
+            if name == "mark_document":
+                cpath = self._container_path(self._string_list([args["path"]], "path")[0])
+                entry = self.context.mark_document_status(
+                    cpath,
+                    status=str(args["status"]),
+                    superseded_by=str(args.get("superseded_by") or ""),
+                    asset_scope=str(args.get("asset_scope") or ""),
+                    note=str(args.get("note") or ""),
+                )
+                return json.dumps({
+                    "path": entry.path, "doc_status": entry.doc_status,
+                    "superseded_by": entry.superseded_by, "asset_scope": entry.asset_scope, "note": entry.note,
+                }, indent=2)
             if name == "plan_update":
                 return self._plan_update(args)
             if name == "verify_artifact":
@@ -354,6 +483,12 @@ class ToolRegistry:
                     raise ValueError("numeric_bounds must be an array of up to 128 limits")
                 if specs and not cpath.lower().endswith(".json"):
                     raise ValueError("numeric_bounds requires a JSON file")
+                tpl = args.get("template_path")
+                if tpl is not None:
+                    tpl_str = self._string_list([tpl], "template_path")[0]
+                    if not cpath.lower().endswith((".xlsx", ".xlsm")):
+                        raise ValueError("template_path requires an XLSX or XLSM file")
+                    self.template_requirements[cpath] = self._container_path(tpl_str)
                 bounds = tuple(NumericBound.parse(item) for item in specs)
                 prior_bounds = self.numeric_requirements.get(cpath, ())
                 self.numeric_requirements[cpath] = tuple(dict.fromkeys([*prior_bounds, *bounds]))
@@ -361,6 +496,23 @@ class ToolRegistry:
                 self.artifact_requirements[cpath] = tuple(dict.fromkeys([*previous, *sections]))
                 checks = await self.check_artifact(cpath)
                 return clip_text(json.dumps([c.to_dict() for c in checks]))
+            if name == "verify_register":
+                cpath = self._container_path(self._string_list([args["path"]], "path")[0])
+                zip_member = str(args["zip_member"]).strip() if args.get("zip_member") else None
+                min_prec = float(args.get("min_precision", 0.60))
+                if not (0.0 <= min_prec <= 1.0):
+                    raise ValueError("min_precision must be between 0.0 and 1.0")
+                key = f"{cpath}::{zip_member}" if zip_member else cpath
+                self.register_requirements[key] = {
+                    "path": cpath,
+                    "zip_member": zip_member,
+                    "sheet": str(args["sheet"]).strip() if args.get("sheet") else None,
+                    "document_column": str(args["document_column"]).strip() if args.get("document_column") else None,
+                    "clause_column": str(args["clause_column"]).strip() if args.get("clause_column") else None,
+                    "min_precision": min_prec,
+                }
+                check = await self.check_register(key)
+                return clip_text(json.dumps(check.to_dict()))
             return f"error: unknown tool {name!r}"
         except (PLEProtocolError, MCPError, KeyError, TypeError, ValueError, FileNotFoundError, PermissionError) as exc:
             return f"error: {type(exc).__name__}: {exc}"

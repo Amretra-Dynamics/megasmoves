@@ -120,6 +120,102 @@ def test_extractors_and_artifact_verification_for_pdf_docx_xlsx() -> None:
     assert bin_kind == "binary" and "Binary file" in bin_txt
 
 
+def test_extractors_zip_png_multisheet_xlsx_and_large_cad() -> None:
+    import struct
+    import zipfile
+
+    # ZIP manifest with junk & self-nest warning
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr(".keep", "")
+        zf.writestr("submission.zip", b"self")
+        zf.writestr("calc.csv", "a,b\n1,2\n")
+    ztxt, zkind = extract_text_from_bytes("submission.zip", zbuf.getvalue())
+    assert zkind == "zip_manifest"
+    assert "WARNING junk" in ztxt and "WARNING self-nested" in ztxt and "calc.csv" in ztxt
+
+    # PNG dimensions extracted without binary garbage
+    png_hdr = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 640, 480) + b"\x08\x02\x00\x00\x00"
+    ptxt, pkind = extract_text_from_bytes("plot.png", png_hdr)
+    assert pkind == "binary_image" and "640x480px" in ptxt
+
+    # Multi-sheet XLSX keeps later sheets visible even when sheet 1 is large
+    wb = openpyxl.Workbook()
+    s1 = wb.active
+    s1.title = "BigData"
+    for i in range(1, 300):
+        s1.append([f"row_{i}", "x" * 60])
+    s2 = wb.create_sheet("Summary")
+    s2.append(["Metric", "Result"])
+    s2.append(["Peak", 42])
+    xbuf = io.BytesIO()
+    wb.save(xbuf)
+    xtxt, xkind = extract_text_from_bytes("multi.xlsx", xbuf.getvalue(), max_chars=8000)
+    assert xkind == "xlsx_sheets_and_formulas"
+    assert "Sheets (2): BigData" in xtxt and "Summary" in xtxt
+    assert "=== Sheet: Summary" in xtxt and "Peak | 42" in xtxt
+
+    # Large IFC and DXF return bounded summaries
+    big_ifc = (
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('1234567890123456789012');\n"
+        + "\n".join(f"#{i}=IFCCARTESIANPOINT((0.,0.,{i}.));" for i in range(2, 1200))
+        + "\nENDSEC;\nEND-ISO-10303-21;\n"
+    ).encode()
+    itxt, ikind = extract_text_from_bytes("big.ifc", big_ifc)
+    assert ikind == "ifc_summary" and "status=passed" in itxt and len(itxt) <= 24_200
+
+    big_dxf = (
+        "0\nSECTION\n2\nTABLES\n0\nLAYER\n2\nGRID\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+        + "0\nLINE\n8\nGRID\n10\n0\n20\n0\n11\n1\n21\n1\n" * 1000
+        + "0\nENDSEC\n0\nEOF\n"
+    ).encode()
+    dtxt, dkind = extract_text_from_bytes("big.dxf", big_dxf)
+    assert dkind == "dxf_summary" and "layers=1 (GRID)" in dtxt and len(dtxt) <= 24_200
+
+
+@pytest.mark.asyncio
+async def test_cross_role_extract_cache_skips_reparse_but_reads_fresh_bytes(tmp_path: Path, monkeypatch) -> None:
+    import megas.tools.registry as reg_mod
+
+    p = tmp_path / "basis.pdf"
+    p.write_bytes(_make_pdf_bytes("Design pressure 120 kPa"))
+    adapter = LocalWorkspaceAdapter(tmp_path, timeout_sec=120)
+    ctx = EngineeringContextStore("m_cache")
+    reg = ToolRegistry(adapter, EngineeringResolver(environment="local_workspace"), ctx, EngineeringTaskGraph(mission_id="m_cache"), VerificationReport("m_cache"))
+
+    extract_calls = 0
+    read_calls = 0
+    orig_extract = reg_mod.extract_text_from_bytes
+    orig_read = adapter.read_file
+
+    def _count_extract(path: str, raw: bytes, **kwargs):
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(path, raw, **kwargs)
+
+    async def _count_read(path: str) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        return await orig_read(path)
+
+    monkeypatch.setattr(reg_mod, "extract_text_from_bytes", _count_extract)
+    monkeypatch.setattr(adapter, "read_file", _count_read)
+
+    first = await reg.execute("read_file", {"path": "basis.pdf"})
+    assert "120 kPa" in first and extract_calls == 1 and read_calls == 1
+    dup = await reg.execute("read_file", {"path": "basis.pdf"})
+    assert "unchanged since earlier read" in dup and extract_calls == 1 and read_calls == 2
+
+    reg.reset_role_read_cache()
+    second_role = await reg.execute("read_file", {"path": "basis.pdf"})
+    assert "120 kPa" in second_role and extract_calls == 1 and read_calls == 3
+
+    p.write_bytes(_make_pdf_bytes("Design pressure 150 kPa"))
+    updated = await reg.execute("read_file", {"path": "basis.pdf"})
+    assert "150 kPa" in updated and extract_calls == 2 and read_calls == 4
+
+
 @pytest.mark.asyncio
 async def test_workspace_tools_list_search_and_binary_read(tmp_path: Path) -> None:
     (tmp_path / "docs").mkdir()

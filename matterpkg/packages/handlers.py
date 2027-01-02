@@ -277,21 +277,84 @@ _IFC_SCHEMA_RE = re.compile(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", re.I)
 _IFC_REF_RE = re.compile(r"#(\d+)")
 
 
+def _split_step_statements(data_block: str) -> tuple[list[tuple[int, str]], list[str]]:
+    """Join multi-line STEP DATA statements on `;` outside single-quoted strings."""
+    statements: list[tuple[int, str]] = []
+    errors: list[str] = []
+    buf: list[str] = []
+    start_line = 0
+    in_quote = False
+    in_comment = False
+
+    for line_no, raw_line in enumerate(data_block.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if in_comment:
+            if "*/" in line:
+                line = line.split("*/", 1)[1].strip()
+                in_comment = False
+                if not line:
+                    continue
+            else:
+                continue
+        if not in_quote and line.startswith("/*"):
+            if "*/" in line:
+                line = line.split("*/", 1)[1].strip()
+                if not line:
+                    continue
+            else:
+                in_comment = True
+                continue
+        if not in_quote and line.startswith("#") and buf:
+            joined = " ".join(buf).strip()
+            if len(errors) < 5:
+                errors.append(f"DATA line {start_line}: missing trailing semicolon")
+            statements.append((start_line, joined))
+            buf = []
+        if not buf:
+            start_line = line_no
+        buf.append(line)
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if in_quote:
+                if ch == "'":
+                    if i + 1 < len(line) and line[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_quote = False
+            elif ch == "'":
+                in_quote = True
+            elif ch == ";" and i == len(line) - 1:
+                statements.append((start_line, " ".join(buf).strip()))
+                buf = []
+                break
+            i += 1
+
+    if buf:
+        joined = " ".join(buf).strip()
+        if joined.startswith("#"):
+            if len(errors) < 5:
+                errors.append(f"DATA line {start_line}: missing trailing semicolon")
+            statements.append((start_line, joined))
+    return statements, errors
+
+
 def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
     has_header = "ISO-10303-21;" in ifc_text and "HEADER;" in ifc_text and "DATA;" in ifc_text and "END-ISO-10303-21;" in ifc_text
     schema_m = _IFC_SCHEMA_RE.search(ifc_text)
     entities: list[str] = []
     defined_ids: set[str] = set()
     dup_ids: list[str] = []
-    syntax_errors: list[str] = []
     data_start = ifc_text.find("DATA;")
     data_end = ifc_text.find("ENDSEC;", data_start) if data_start >= 0 else -1
-    data_block = ifc_text[data_start:data_end] if data_start >= 0 and data_end > data_start else ""
-    for line_no, raw_line in enumerate(data_block.splitlines(), 1):
-        line = raw_line.strip()
-        if not line.startswith("#"):
+    data_block = ifc_text[data_start + 5:data_end] if data_start >= 0 and data_end > data_start else ""
+    statements, syntax_errors = _split_step_statements(data_block)
+    for line_no, stmt in statements:
+        if not stmt.startswith("#"):
             continue
-        em = re.match(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(", line)
+        em = re.match(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(", stmt)
         if not em:
             if len(syntax_errors) < 5:
                 syntax_errors.append(f"DATA line {line_no}: malformed entity")
@@ -301,12 +364,12 @@ def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
             dup_ids.append(eid)
         defined_ids.add(eid)
         entities.append(etype)
-        if '\\"' in line and len(syntax_errors) < 5:
+        if ('\\"' in stmt or "\\'" in stmt) and len(syntax_errors) < 5:
             syntax_errors.append(f"#{eid}: invalid STEP backslash-escaped quote")
-        if line.count("'") % 2 != 0 and len(syntax_errors) < 5:
+        if stmt.count("'") % 2 != 0 and len(syntax_errors) < 5:
             syntax_errors.append(f"#{eid}: unbalanced single quote")
         # Ignore parens inside single-quoted STEP strings when checking balance.
-        unquoted = re.sub(r"'(?:''|[^'])*'", "''", line)
+        unquoted = re.sub(r"'(?:''|[^'])*'", "''", stmt)
         if unquoted.count("(") != unquoted.count(")") and len(syntax_errors) < 5:
             syntax_errors.append(f"#{eid}: unbalanced parentheses")
     if dup_ids and len(syntax_errors) < 5:

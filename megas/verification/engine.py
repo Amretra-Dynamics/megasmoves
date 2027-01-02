@@ -19,9 +19,15 @@ import ast
 from contextlib import closing
 import csv
 import io
+import itertools
 import json
 import math
+from pathlib import Path
+import posixpath
 import re
+import shutil
+import subprocess
+import tempfile
 from typing import Any, NamedTuple, Sequence
 import zipfile
 
@@ -226,11 +232,277 @@ def _verify_csv(path: str, raw: bytes) -> VerificationCheck:
     )
 
 
+def _normalize_header_token(value: Any) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
+
+
+def _normalize_header_label(value: Any) -> str:
+    if value is None:
+        return ""
+    return " ".join(str(value).strip().lower().split())
+
+
+_REGISTER_DOC_ALIASES = frozenset({
+    "document", "doc", "source", "source_ref", "source_doc", "source_document",
+    "governing_doc", "governing_document", "file", "filename",
+    "reference_doc", "reference_document", "doc_ref", "document_ref",
+})
+_REGISTER_CLAUSE_ALIASES = frozenset({
+    "clause", "section", "clause_ref", "section_ref", "ref",
+    "paragraph", "clause_section", "section_clause", "reference",
+})
+
+
+def load_citation_register_rows(
+    path: str,
+    raw: bytes,
+    *,
+    sheet: str | None = None,
+    document_column: str | None = None,
+    clause_column: str | None = None,
+    max_rows: int = 150,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Extract normalized `{document, clause}` rows from a CSV, JSON, or XLSX register."""
+    lower = path.lower()
+    raw_rows: list[list[Any]] = []
+    headers: list[str] = []
+
+    try:
+        if lower.endswith(".json"):
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=_finite_float)
+            items: Any = parsed
+            if isinstance(parsed, dict):
+                for key in ("rows", "items", "constraints", "register", "citations", "entries"):
+                    if isinstance(parsed.get(key), list):
+                        items = parsed[key]
+                        break
+                else:
+                    return [], f"JSON register must be an array or contain a register list key (found keys: {sorted(parsed)[:8]})"
+            if not isinstance(items, list):
+                return [], "JSON register payload must be a list of objects"
+            if not items:
+                return [], None
+            dict_items = [x for x in items[:max_rows] if isinstance(x, dict)]
+            if not dict_items:
+                return [], "JSON register contains no object rows"
+            all_keys = list(dict.fromkeys(str(k) for d in dict_items for k in d))
+            headers = all_keys
+            doc_key = _match_column(all_keys, document_column, _REGISTER_DOC_ALIASES)
+            if not doc_key:
+                return [], f"missing document/source column; headers={all_keys[:12]}"
+            clause_key = _match_column(all_keys, clause_column, _REGISTER_CLAUSE_ALIASES)
+            out = [
+                {
+                    "document": "" if d.get(doc_key) is None else str(d.get(doc_key)).strip(),
+                    "clause": "" if (clause_key is None or d.get(clause_key) is None) else str(d.get(clause_key)).strip(),
+                }
+                for d in dict_items
+            ]
+            return out, None
+
+        if lower.endswith(".csv"):
+            with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+                for row in csv.reader(stream, strict=True):
+                    if any(cell.strip() for cell in row):
+                        if not headers:
+                            headers = [cell.strip() for cell in row]
+                        else:
+                            raw_rows.append(row)
+                            if len(raw_rows) >= max_rows:
+                                break
+        elif lower.endswith((".xlsx", ".xlsm")):
+            import openpyxl
+
+            with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)) as wb:
+                if not wb.sheetnames:
+                    return [], "workbook has no sheets"
+                if sheet:
+                    if sheet not in wb.sheetnames:
+                        return [], f"sheet {sheet!r} not found (available: {wb.sheetnames[:10]})"
+                    ws = wb[sheet]
+                else:
+                    picked = next(
+                        (s for s in wb.sheetnames if any(tok in s.lower() for tok in ("register", "citation", "constraint"))),
+                        wb.sheetnames[0],
+                    )
+                    ws = wb[picked]
+                ws.reset_dimensions()
+                for row in ws.iter_rows(values_only=True):
+                    if any(cell is not None and str(cell).strip() for cell in row):
+                        if not headers:
+                            headers = ["" if cell is None else str(cell).strip() for cell in row]
+                        else:
+                            raw_rows.append(list(row))
+                            if len(raw_rows) >= max_rows:
+                                break
+        else:
+            return [], f"unsupported register format for {path} (expected .csv, .json, .xlsx, or .xlsm)"
+    except Exception as exc:  # noqa: BLE001
+        return [], f"register parse failure ({type(exc).__name__}): {exc}"
+
+    if not headers:
+        return [], None
+    doc_col = _match_column(headers, document_column, _REGISTER_DOC_ALIASES)
+    if doc_col is None:
+        return [], f"missing document/source column; headers={headers[:12]}"
+    clause_col = _match_column(headers, clause_column, _REGISTER_CLAUSE_ALIASES)
+    doc_idx = headers.index(doc_col)
+    clause_idx = headers.index(clause_col) if clause_col is not None else None
+    out: list[dict[str, Any]] = []
+    for row in raw_rows:
+        doc_val = row[doc_idx] if doc_idx < len(row) else None
+        clause_val = row[clause_idx] if (clause_idx is not None and clause_idx < len(row)) else None
+        out.append({
+            "document": "" if doc_val is None else str(doc_val).strip(),
+            "clause": "" if clause_val is None else str(clause_val).strip(),
+        })
+    return out, None
+
+
+def _match_column(headers: Sequence[str], explicit: str | None, aliases: frozenset[str]) -> str | None:
+    if explicit:
+        want = explicit.strip().lower()
+        return next((h for h in headers if h.strip().lower() == want), None)
+    for h in headers:
+        if _normalize_header_token(h) in aliases:
+            return h
+    for h in headers:
+        toks = set(_normalize_header_token(h).split("_"))
+        if toks & aliases:
+            return h
+    return None
+
+
+def find_libreoffice_binary() -> str | None:
+    """Return path to headless LibreOffice binary if installed, else None."""
+    return shutil.which("soffice") or shutil.which("libreoffice")
+
+
+def recalculate_xlsx_bytes(raw: bytes, *, timeout_sec: int = 60, suffix: str = ".xlsx") -> tuple[bytes | None, str]:
+    """Recalculate workbook formulas via isolated headless LibreOffice profile.
+
+    Never mutates inputs and isolates UserInstallation so concurrent runs do not contend.
+    """
+    binary = find_libreoffice_binary()
+    if not binary:
+        return None, "LibreOffice (soffice/libreoffice) is not installed"
+    ext = suffix.lower() if suffix.lower() in (".xlsx", ".xlsm") else ".xlsx"
+    with tempfile.TemporaryDirectory(prefix="megas_lo_") as tmp:
+        tmp_path = Path(tmp)
+        in_path = tmp_path / f"input{ext}"
+        out_dir = tmp_path / "out"
+        profile_dir = tmp_path / "profile"
+        out_dir.mkdir()
+        profile_dir.mkdir()
+        in_path.write_bytes(raw)
+        cmd = [
+            binary,
+            "--headless",
+            f"-env:UserInstallation={profile_dir.as_uri()}",
+            "--convert-to",
+            "xlsx",
+            "--outdir",
+            str(out_dir),
+            str(in_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(5, int(timeout_sec)), check=False)
+        except subprocess.TimeoutExpired:
+            return None, f"LibreOffice recalculation timed out after {timeout_sec}s"
+        except OSError as exc:
+            return None, f"LibreOffice invocation failed: {exc}"
+        out_path = out_dir / "input.xlsx"
+        if proc.returncode != 0 or not out_path.exists():
+            detail = (proc.stderr or proc.stdout or "").strip()[:240]
+            return None, f"LibreOffice exited {proc.returncode}: {detail or 'output missing'}"
+        return out_path.read_bytes(), "ok"
+
+
+def _summarize_xlsx_template_view(raw: bytes) -> dict[str, tuple[list[str], int]]:
+    import openpyxl
+
+    summary: dict[str, tuple[list[str], int]] = {}
+    with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True)) as wb:
+        for sheet in wb.worksheets:
+            sheet.reset_dimensions()
+            headers: list[str] = []
+            nonblank_rows = 0
+            for row in sheet.iter_rows(values_only=True):
+                if any(cell is not None and str(cell).strip() != "" for cell in row):
+                    nonblank_rows += 1
+                    if nonblank_rows == 1:
+                        headers = [_normalize_header_label(cell) for cell in row if cell is not None and str(cell).strip() != ""]
+                    if nonblank_rows >= 2:
+                        break
+            summary[sheet.title] = (headers, nonblank_rows)
+    return summary
+
+
+def verify_xlsx_against_template(
+    output_path: str,
+    output_raw: bytes,
+    template_path: str,
+    template_raw: bytes,
+) -> list[VerificationCheck]:
+    """Compare delivered workbook sheets, row-1 headers, and populated rows against a template."""
+    try:
+        tpl = _summarize_xlsx_template_view(template_raw)
+        out = _summarize_xlsx_template_view(output_raw)
+    except Exception as exc:  # noqa: BLE001
+        return [VerificationCheck(
+            f"artifact:{output_path}:template", "artifact", "uncertain",
+            f"Could not compare against template {template_path} ({type(exc).__name__}: {exc})", True,
+        )]
+    out_by_norm = {name.strip().lower(): (name, info) for name, info in out.items()}
+    missing_sheets: list[str] = []
+    missing_headers: list[str] = []
+    empty_sheets: list[str] = []
+    for t_name, (t_headers, t_rows) in tpl.items():
+        match = out_by_norm.get(t_name.strip().lower())
+        if match is None:
+            missing_sheets.append(t_name)
+            continue
+        _, (o_headers, o_rows) = match
+        o_set = set(o_headers)
+        for hdr in t_headers:
+            if hdr not in o_set and len(missing_headers) < 10:
+                missing_headers.append(f"{t_name}!{hdr}")
+        if t_headers and o_rows <= 1:
+            tag = " (template has example rows)" if t_rows >= 2 else ""
+            empty_sheets.append(f"{t_name}{tag}")
+
+    checks: list[VerificationCheck] = []
+    if missing_sheets:
+        checks.append(VerificationCheck(
+            f"artifact:{output_path}:template_sheets", "artifact", "failed",
+            f"Missing {len(missing_sheets)} template sheet(s) vs {template_path}: {', '.join(missing_sheets[:8])}", True,
+        ))
+    if missing_headers:
+        checks.append(VerificationCheck(
+            f"artifact:{output_path}:template_headers", "artifact", "failed",
+            f"Missing template header(s) vs {template_path}: {', '.join(missing_headers[:8])}", True,
+        ))
+    if empty_sheets:
+        checks.append(VerificationCheck(
+            f"artifact:{output_path}:template_rows", "artifact", "uncertain",
+            f"{len(empty_sheets)} template sheet(s) have no data rows below header: {', '.join(empty_sheets[:8])}", True,
+        ))
+    if not checks:
+        checks.append(VerificationCheck(
+            f"artifact:{output_path}:template", "artifact", "passed",
+            f"Matches template {template_path} ({len(tpl)} sheet(s) and row-1 headers present and populated)", True,
+        ))
+    return checks
+
+
 def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
     import openpyxl
 
     errors: list[str] = []
     uncached: list[str] = []
+    uncached_total = 0
     header_only_sheets: list[str] = []
     populated = False
     # Stream both XML views in lockstep. Looking up cached values by coordinate
@@ -242,22 +514,25 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
             sheet.reset_dimensions()
             values.reset_dimensions()
             nonblank_rows = 0
-            for row, saved in zip(sheet.iter_rows(), values.iter_rows(), strict=True):
+            for row, saved in itertools.zip_longest(sheet.iter_rows(), values.iter_rows(), fillvalue=()):
                 row_has_data = False
-                for cell, value in zip(row, saved, strict=True):
-                    if cell.value is None:
+                for cell, value in itertools.zip_longest(row, saved, fillvalue=None):
+                    cval = cell.value if cell is not None else None
+                    vval = value.value if value is not None else None
+                    if cval is None and vval is None:
                         continue
                     populated = True
                     row_has_data = True
-                    if isinstance(cell.value, str) and cell.value.startswith("=") and value.value is None:
+                    if isinstance(cval, str) and cval.startswith("=") and vval is None:
+                        uncached_total += 1
                         if len(uncached) < 5:
                             uncached.append(f"{sheet.title}!{cell.coordinate}")
-                    for candidate in (cell, value):
-                        text = candidate.value
+                    for text in (cval, vval):
                         if isinstance(text, str) and "#" in text and len(errors) < 5:
                             token = next((s for s in FORMULA_ERRORS if s in text), None)
                             if token:
-                                errors.append(f"{sheet.title}!{cell.coordinate}:{token}")
+                                coord = cell.coordinate if cell is not None else value.coordinate
+                                errors.append(f"{sheet.title}!{coord}:{token}")
                                 break
                 if row_has_data:
                     nonblank_rows += 1
@@ -269,10 +544,12 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
             f"artifact:{path}:xlsx", "artifact", "failed",
             f"XLSX error(s): {errors or ['no populated cells']}", True,
         )
-    if uncached:
+    if uncached_total:
         return VerificationCheck(
             f"artifact:{path}:xlsx", "artifact", "failed",
-            f"XLSX has uncached formula value(s) ({', '.join(uncached)}): recalculate via LibreOffice (--headless --convert-to xlsx) because graders read data_only=True",
+            f"XLSX has {uncached_total} uncached formula value(s) (e.g. {', '.join(uncached)}): "
+            "recalculate via LibreOffice (soffice --headless -env:UserInstallation=file:///tmp/lo_profile --convert-to xlsx --outdir <dir> <file>) "
+            "because graders read data_only=True",
             True,
         )
     if count >= 2 and header_only_sheets:
@@ -287,50 +564,92 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
     )
 
 
-def _verify_zip(path: str, raw: bytes) -> VerificationCheck:
-    """Check transport integrity, archive hygiene, and embedded machine-readable deliverables."""
-    import posixpath
+_ZIP_INSPECT_EXTS = (
+    ".json", ".csv", ".xlsx", ".xlsm", ".docx", ".pdf",
+    ".md", ".txt", ".yaml", ".yml", ".ifc", ".dxf", ".py", ".zip",
+)
+_ZIP_JUNK_BASENAMES = frozenset({".keep", ".ds_store", "thumbs.db"})
 
+
+def _is_zip_junk(filename: str) -> bool:
+    norm = filename.replace("\\", "/")
+    base = posixpath.basename(norm).lower()
+    parts = [p.lower() for p in norm.split("/") if p]
+    return (
+        base in _ZIP_JUNK_BASENAMES
+        or base.startswith("~$")
+        or base.endswith(".pyc")
+        or "__macosx" in parts
+        or "__pycache__" in parts
+    )
+
+
+def _verify_zip(path: str, raw: bytes, *, _depth: int = 0) -> VerificationCheck:
+    """Check transport integrity, archive hygiene, and embedded deliverables."""
     check_id = f"artifact:{path}:zip"
     outer_base = posixpath.basename(path).lower()
+    failure_notes: list[str] = []
+    uncertain_notes: list[str] = []
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         files = [item for item in zf.infolist() if not item.is_dir()]
         if not any(item.file_size for item in files):
             return VerificationCheck(check_id, "artifact", "failed", "ZIP contains no nonempty files", True)
         if len({item.filename for item in files}) != len(files):
-            return VerificationCheck(check_id, "artifact", "failed", "ZIP contains duplicate file names", True)
-        junk = [
-            item.filename for item in files
-            if posixpath.basename(item.filename).lower() in (".keep", ".ds_store", "thumbs.db")
-            or item.filename.startswith("__MACOSX/")
-        ]
+            failure_notes.append("ZIP contains duplicate file names")
+        junk = [item.filename for item in files if _is_zip_junk(item.filename)]
         if junk:
-            return VerificationCheck(check_id, "artifact", "failed", f"ZIP contains stray junk file(s): {', '.join(junk[:5])}", True)
+            failure_notes.append(f"ZIP contains stray junk file(s): {', '.join(junk[:5])}")
         nested_self = [
             item.filename for item in files
             if item.filename.lower().endswith(".zip") and posixpath.basename(item.filename).lower() == outer_base
         ]
+        nested_self_set = set(nested_self)
         if nested_self:
-            return VerificationCheck(check_id, "artifact", "failed", f"ZIP nests itself ({', '.join(nested_self[:3])}); exclude outer archive when zipping", True)
+            failure_notes.append(f"ZIP nests itself ({', '.join(nested_self[:3])}); exclude outer archive when zipping")
         if len(files) > 4096 or sum(item.file_size for item in files) > 64 * 1024**2:
             return VerificationCheck(check_id, "artifact", "uncertain", "ZIP exceeds in-memory verification budget", True)
         bad = zf.testzip()
         if bad is not None:
-            return VerificationCheck(check_id, "artifact", "failed", f"ZIP corrupt entry: {bad}", True)
+            failure_notes.append(f"ZIP corrupt entry: {bad}")
         inspected = 0
-        uncertain_notes: list[str] = []
         for item in files:
-            if not item.filename.lower().endswith((".json", ".csv", ".xlsx", ".ifc", ".dxf", ".py")):
+            lower_name = item.filename.lower()
+            if not lower_name.endswith(_ZIP_INSPECT_EXTS):
+                continue
+            if item.filename in nested_self_set:
+                continue
+            if lower_name.endswith(".zip") and _depth >= 1:
+                uncertain_notes.append(f"Nested ZIP past depth limit not expanded: {item.filename}")
                 continue
             if item.file_size > 8 * 1024**2:
                 uncertain_notes.append(f"Large result needs separate review: {item.filename}")
                 continue
+            if lower_name.endswith(".zip"):
+                member_raw = zf.read(item)
+                if not member_raw:
+                    failure_notes.append(f"{item.filename}: File {item.filename} is empty (0 bytes)")
+                else:
+                    try:
+                        inner = _verify_zip(item.filename, member_raw, _depth=_depth + 1)
+                        if inner.status == "failed":
+                            failure_notes.append(f"{item.filename}: {inner.summary}")
+                        elif inner.status == "uncertain":
+                            uncertain_notes.append(f"{item.filename}: {inner.summary}")
+                    except Exception as exc:  # noqa: BLE001
+                        failure_notes.append(f"{item.filename}: Artifact parse failure ({type(exc).__name__}): {exc}")
+                inspected += 1
+                continue
             for check in verify_artifact_bytes(item.filename, zf.read(item)):
                 if check.status == "failed":
-                    return VerificationCheck(check_id, "artifact", "failed", f"{item.filename}: {check.summary}", True)
+                    failure_notes.append(f"{item.filename}: {check.summary}")
+                    break
                 if check.status == "uncertain":
                     uncertain_notes.append(f"{item.filename}: {check.summary}")
             inspected += 1
+    if failure_notes:
+        shown = "; ".join(failure_notes[:8])
+        extra = f" (+{len(failure_notes) - 8} more failure(s))" if len(failure_notes) > 8 else ""
+        return VerificationCheck(check_id, "artifact", "failed", f"{shown}{extra}", True)
     if uncertain_notes:
         return VerificationCheck(
             check_id, "artifact", "uncertain",
@@ -411,7 +730,7 @@ def verify_artifact_bytes(
             checks.append(VerificationCheck(f"artifact:{path}:syntax", "artifact", "passed", "Valid Python AST syntax", True))
         elif lower.endswith(".csv"):
             checks.append(_verify_csv(path, raw))
-        elif lower.endswith(".xlsx"):
+        elif lower.endswith((".xlsx", ".xlsm")):
             checks.append(_verify_xlsx(path, raw))
         elif lower.endswith(".docx"):
             import docx

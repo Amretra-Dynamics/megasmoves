@@ -467,7 +467,7 @@ class ModelProvider:
                     raise ModelBadRequest(msg[:400]) from exc
                 if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
                     raise ModelBadRequest(f"HTTP {exc.status_code}: {msg[:300]}") from exc
-                if exc.status_code == 429 and ("GenerateRequestsPerDay" in msg or "PerDay" in msg):
+                if exc.status_code == 429 and ("GenerateRequestsPerDay" in msg or "PerDay" in msg or "insufficient_quota" in msg):
                     raise ModelBadRequest(f"Daily quota exhausted (non-retryable): {msg[:240]}") from exc
                 if exc.status_code in (429, 503):
                     retry_after = _retry_after_seconds(exc)
@@ -563,6 +563,6 @@ class ModelProvider:
         for idx in candidates[:cut_count]:
             text = str(messages[idx]["content"])
             if len(text) > 1000:
-                messages[idx]["content"] = text[:600] + "\n[... compacted to fit context; re-read if needed ...]"
+                messages[idx]["content"] = text[:600] + "\n[... compacted to fit context; use context_query for targeted excerpts or inspect via bash ...]"
                 changed = True
         return changed

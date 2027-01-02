@@ -506,11 +506,15 @@ class MegasPhysicalRuntime:
         self.plan.mark_status("verify", state, evidence_ref=f"overall:{status}")
 
     async def _refresh_deterministic_verification(self) -> None:
-        """Re-run cross-discipline and per-artifact checks cleanly (no stale failures)."""
+        """Re-run cross-discipline, per-artifact, and citation-register checks cleanly (no stale failures)."""
         self.verifier.checks = [
             c for c in self.verifier.checks
-            if c.check_id != "cross_discipline:conflicts" and not c.check_id.startswith("artifact:")
+            if c.check_id != "cross_discipline:conflicts"
+            and not c.check_id.startswith("artifact:")
+            and not c.check_id.startswith("register:")
         ]
         self.verifier.add(verify_cross_discipline_consistency(self.context.indexes["conflicting_information"]))
         for path in self.tools.verification_paths:
             await self.tools.check_artifact(path, replace=False)
+        for key in self.tools.register_requirements:
+            await self.tools.check_register(key, replace=False)
