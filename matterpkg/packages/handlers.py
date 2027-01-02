@@ -275,70 +275,121 @@ def inspect_xlsx_b64(content_b64: str) -> dict[str, Any]:
 _IFC_ENTITY_RE = re.compile(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(", re.M)
 _IFC_SCHEMA_RE = re.compile(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", re.I)
 _IFC_REF_RE = re.compile(r"#(\d+)")
+_STEP_DEF_START_RE = re.compile(r"#\d+\s*=")
+_STEP_STR_TERMINATORS = frozenset(",);\r\n\t ")
 
 
-def _split_step_statements(data_block: str) -> tuple[list[tuple[int, str]], list[str]]:
-    """Join multi-line STEP DATA statements on `;` outside single-quoted strings."""
+def _lex_step_data(data_block: str) -> tuple[list[tuple[int, str]], str, list[str]]:
+    """Lex STEP DATA block into statements while stripping comments and handling multi-line entities."""
     statements: list[tuple[int, str]] = []
     errors: list[str] = []
+    clean_chars: list[str] = []
     buf: list[str] = []
-    start_line = 0
+    start_line = 1
+    line_no = 1
+    paren_depth = 0
     in_quote = False
     in_comment = False
+    n = len(data_block)
+    i = 0
 
-    for line_no, raw_line in enumerate(data_block.splitlines(), 1):
-        line = raw_line.strip()
-        if not line:
-            continue
+    def _add_error(msg: str) -> None:
+        if len(errors) < 5:
+            errors.append(msg)
+
+    def _flush() -> None:
+        nonlocal buf, paren_depth
+        stmt = " ".join("".join(buf).split())
+        if stmt:
+            statements.append((start_line, stmt))
+        buf = []
+        paren_depth = 0
+
+    while i < n:
+        ch = data_block[i]
         if in_comment:
-            if "*/" in line:
-                line = line.split("*/", 1)[1].strip()
+            if ch == "*" and i + 1 < n and data_block[i + 1] == "/":
                 in_comment = False
-                if not line:
-                    continue
-            else:
+                clean_chars.append(" ")
+                if buf:
+                    buf.append(" ")
+                i += 2
                 continue
-        if not in_quote and line.startswith("/*"):
-            if "*/" in line:
-                line = line.split("*/", 1)[1].strip()
-                if not line:
-                    continue
-            else:
-                in_comment = True
-                continue
-        if not in_quote and line.startswith("#") and buf:
-            joined = " ".join(buf).strip()
-            if len(errors) < 5:
-                errors.append(f"DATA line {start_line}: missing trailing semicolon")
-            statements.append((start_line, joined))
-            buf = []
-        if not buf:
-            start_line = line_no
-        buf.append(line)
-        i = 0
-        while i < len(line):
-            ch = line[i]
-            if in_quote:
-                if ch == "'":
-                    if i + 1 < len(line) and line[i + 1] == "'":
-                        i += 2
-                        continue
-                    in_quote = False
-            elif ch == "'":
-                in_quote = True
-            elif ch == ";" and i == len(line) - 1:
-                statements.append((start_line, " ".join(buf).strip()))
-                buf = []
-                break
+            if ch == "\n":
+                line_no += 1
+                clean_chars.append("\n")
             i += 1
+            continue
 
+        if in_quote:
+            if ch == "'":
+                if i + 1 < n and data_block[i + 1] == "'":
+                    buf.append("''")
+                    clean_chars.append("''")
+                    i += 2
+                    continue
+                if i > 0 and data_block[i - 1] == "\\" and i + 1 < n and data_block[i + 1] not in _STEP_STR_TERMINATORS:
+                    _add_error(f"DATA line {start_line}: invalid STEP backslash-escaped quote")
+                in_quote = False
+            elif ch == "\n":
+                line_no += 1
+            buf.append(ch)
+            clean_chars.append(ch)
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and data_block[i + 1] == "*":
+            in_comment = True
+            clean_chars.append(" ")
+            if buf:
+                buf.append(" ")
+            i += 2
+            continue
+        if ch == "'":
+            if not buf:
+                start_line = line_no
+            in_quote = True
+            buf.append(ch)
+            clean_chars.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            clean_chars.append(ch)
+            if buf:
+                buf.append(ch)
+                _flush()
+            i += 1
+            continue
+        if ch == "#" and paren_depth == 0 and buf and _STEP_DEF_START_RE.match(data_block, i):
+            prev = " ".join("".join(buf).split())
+            if prev.startswith("#"):
+                _add_error(f"DATA line {start_line}: missing trailing semicolon")
+            _flush()
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "\n":
+            line_no += 1
+        clean_chars.append(ch)
+        if not buf:
+            if ch.isspace():
+                i += 1
+                continue
+            start_line = line_no
+        buf.append(" " if ch.isspace() else ch)
+        i += 1
+
+    if in_comment:
+        _add_error("DATA: unclosed block comment")
+    if in_quote:
+        _add_error(f"DATA line {start_line}: unclosed single quote")
     if buf:
-        joined = " ".join(buf).strip()
+        joined = " ".join("".join(buf).split())
         if joined.startswith("#"):
-            if len(errors) < 5:
-                errors.append(f"DATA line {start_line}: missing trailing semicolon")
+            _add_error(f"DATA line {start_line}: missing trailing semicolon")
             statements.append((start_line, joined))
-    return statements, errors
+    return statements, "".join(clean_chars), errors
 
 
 def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
@@ -350,21 +401,22 @@ def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
     data_start = ifc_text.find("DATA;")
     data_end = ifc_text.find("ENDSEC;", data_start) if data_start >= 0 else -1
     data_block = ifc_text[data_start + 5:data_end] if data_start >= 0 and data_end > data_start else ""
-    statements, syntax_errors = _split_step_statements(data_block)
+    statements, clean_data_block, syntax_errors = _lex_step_data(data_block)
     for line_no, stmt in statements:
         if not stmt.startswith("#"):
             continue
-        em = re.match(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(", stmt)
+        em = re.match(r"^#(\d+)\s*=\s*(?:([A-Z0-9_]+)\s*\(|\()", stmt)
         if not em:
             if len(syntax_errors) < 5:
                 syntax_errors.append(f"DATA line {line_no}: malformed entity")
             continue
-        eid, etype = em.group(1), em.group(2)
+        eid = em.group(1)
+        etype = em.group(2) or "COMPLEX_ENTITY"
         if eid in defined_ids:
             dup_ids.append(eid)
         defined_ids.add(eid)
         entities.append(etype)
-        if ('\\"' in stmt or "\\'" in stmt) and len(syntax_errors) < 5:
+        if '\\"' in stmt and len(syntax_errors) < 5:
             syntax_errors.append(f"#{eid}: invalid STEP backslash-escaped quote")
         if stmt.count("'") % 2 != 0 and len(syntax_errors) < 5:
             syntax_errors.append(f"#{eid}: unbalanced single quote")
@@ -375,7 +427,7 @@ def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
     if dup_ids and len(syntax_errors) < 5:
         syntax_errors.append(f"duplicate entity ID(s): #{', #'.join(dup_ids[:4])}")
     if defined_ids:
-        unquoted_data = re.sub(r"'(?:''|[^'])*'", "''", data_block)
+        unquoted_data = re.sub(r"'(?:''|[^'])*'", "''", clean_data_block)
         referenced_ids = set(_IFC_REF_RE.findall(unquoted_data))
         dangling = sorted(referenced_ids - defined_ids, key=int)
         if dangling and len(syntax_errors) < 5:

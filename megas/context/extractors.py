@@ -11,6 +11,7 @@ import io
 import itertools
 import json
 import posixpath
+import re
 import struct
 from typing import Any
 import zipfile
@@ -36,6 +37,13 @@ def _is_junk_member(member_path: str) -> bool:
     )
 
 
+def _is_unsafe_member(member_path: str) -> bool:
+    norm = member_path.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return True
+    return ".." in [p for p in norm.split("/") if p]
+
+
 def _extract_zip_manifest(path: str, raw: bytes, max_chars: int) -> tuple[str, str]:
     outer_base = posixpath.basename(path).lower()
     digest = hashlib.sha256(raw).hexdigest()[:16]
@@ -43,6 +51,7 @@ def _extract_zip_manifest(path: str, raw: bytes, max_chars: int) -> tuple[str, s
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             files = [zi for zi in zf.infolist() if not zi.is_dir()]
             total_bytes = sum(zi.file_size for zi in files)
+            unsafe = [zi.filename for zi in files if _is_unsafe_member(zi.filename)]
             junk = [zi.filename for zi in files if _is_junk_member(zi.filename)]
             self_nested = [
                 zi.filename for zi in files
@@ -51,6 +60,8 @@ def _extract_zip_manifest(path: str, raw: bytes, max_chars: int) -> tuple[str, s
             lines = [
                 f"ZIP manifest: {posixpath.basename(path)} ({len(files)} file(s), {len(raw)} archive bytes, {total_bytes} uncompressed bytes, sha256={digest})"
             ]
+            if unsafe:
+                lines.append(f"WARNING unsafe path(s): {', '.join(unsafe[:8])}")
             if junk:
                 lines.append(f"WARNING junk member(s): {', '.join(junk[:8])}")
             if self_nested:
@@ -173,8 +184,11 @@ def extract_text_from_bytes(path: str, raw: bytes, *, max_chars: int = 200_000) 
                             break
                         vals = []
                         for v, cv in itertools.zip_longest(row, cached, fillvalue=None):
-                            if isinstance(v, str) and v.startswith("="):
-                                vals.append(f"{v} [={cv}]" if cv is not None else v)
+                            ftext = v if (isinstance(v, str) and v.startswith("=")) else (
+                                v.text if isinstance(getattr(v, "text", None), str) and v.text.startswith("=") else None
+                            )
+                            if ftext is not None:
+                                vals.append(f"{ftext} [={cv}]" if cv is not None else ftext)
                             else:
                                 vals.append("" if v is None else str(v))
                         if any(vals):

@@ -33,6 +33,10 @@ from megas.verification.engine import (
 
 MAX_TOOL_RESULT_CHARS = 30_000
 DIRECT_MCP_CHARS = 40_000
+_NON_CACHEABLE_EXTRACT_KINDS = frozenset({
+    "zip_manifest", "zip_error", "binary_image", "binary_cad", "binary",
+    "pdf_error", "docx_error", "xlsx_error", "csv_error",
+})
 MAX_TOTAL_TOOLS = 128
 
 
@@ -100,7 +104,7 @@ def core_tool_defs() -> list[dict[str, Any]]:
                   expected_outputs={"type": "array", "items": {"type": "string"}, "maxItems": 128},
                   objective={"type": "string"}, discipline={"type": "string"}, dependencies={"type": "array", "items": {"type": "string"}},
                   status={"type": "string"}, evidence_ref={"type": "string"}, failure_note={"type": "string"}),
-        _tool_def("verify_artifact", "Register and validate a deliverable. Sections apply to text, Markdown, PDF and DOCX. For JSON, numeric_bounds checks inclusive limits at JSON pointers (e.g. /samples/0). For XLSX/XLSM, optional template_path checks sheet and row-1 header coverage. All registered checks persist through repairs.", ["path"],
+        _tool_def("verify_artifact", "Register and validate a deliverable. Sections apply to text, Markdown, PDF and DOCX. For JSON, numeric_bounds checks inclusive limits at JSON pointers (e.g. /samples/0). For XLSX/XLSM, optional template_path checks sheet and header coverage. All registered checks persist through repairs.", ["path"],
                   numeric_bounds={"type": "array", "maxItems": 128, "items": {
                       "type": "object", "required": ["pointer"], "properties": {
                           "pointer": {"type": "string"}, "minimum": {"type": "number"}, "maximum": {"type": "number"},
@@ -150,8 +154,8 @@ class ToolRegistry:
         self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], tuple[NumericBound, ...], str | None, bytes | None, list[VerificationCheck]]] = {}
         # Per-role deduplication for repeated read_file calls on unchanged bytes.
         self._role_read_cache: dict[str, tuple[str, int, str]] = {}
-        # Bounded cross-role cache of extracted text keyed by (sha256_bytes, byte_len).
-        self._extract_cache: dict[tuple[bytes, int], tuple[str, str]] = {}
+        # Bounded cross-role cache of extracted text keyed by (sha256_bytes, byte_len, ext).
+        self._extract_cache: dict[tuple[bytes, int, str], tuple[str, str]] = {}
 
     def reset_role_read_cache(self) -> None:
         """Reset per-role read deduplication so independent reviewers read afresh."""
@@ -180,9 +184,9 @@ class ToolRegistry:
         lower = path.lower()
         if not lower.endswith((".xlsx", ".xlsm")):
             return None, False
-        base_stem = posixpath.splitext(posixpath.basename(lower))[0].strip(" _-")
+        base_norm = re.sub(r"[-\s_]+", "_", posixpath.splitext(posixpath.basename(lower))[0]).strip("_")
         tpl_pat = re.compile(r"(?:^|[-_ ])template(?=$|[-_ ])")
-        if not base_stem or tpl_pat.search(base_stem):
+        if not base_norm or tpl_pat.search(posixpath.splitext(posixpath.basename(lower))[0]):
             return None, False
         matches: list[str] = []
         for candidate in self.context.inventory:
@@ -192,9 +196,8 @@ class ToolRegistry:
             cand_stem = posixpath.splitext(posixpath.basename(cand_lower))[0]
             if not tpl_pat.search(cand_stem):
                 continue
-            stripped = tpl_pat.sub("_", cand_stem).strip(" _-")
-            stripped = re.sub(r"_{2,}", "_", stripped)
-            if stripped == base_stem:
+            stripped = re.sub(r"[-\s_]+", "_", tpl_pat.sub("_", cand_stem)).strip("_")
+            if stripped == base_norm:
                 matches.append(candidate)
         return (matches[0], False) if len(matches) == 1 else (None, False)
 
@@ -281,6 +284,11 @@ class ToolRegistry:
                     check_id, base.category, base.status, base.summary,
                     base.hard_constraint, base.expected, base.actual, base.unit, base.evidence_refs,
                 )
+        except (FileNotFoundError, KeyError) as exc:
+            check = VerificationCheck(
+                check_id, "requirements", "failed",
+                f"Register file or ZIP member missing for {key} ({type(exc).__name__}: {exc})", True,
+            )
         except Exception as exc:  # noqa: BLE001
             check = VerificationCheck(
                 check_id, "requirements", "uncertain",
@@ -410,13 +418,15 @@ class ToolRegistry:
                         f"[unchanged since earlier read in this role: path={cpath}, extracted={prev[2]}, "
                         f"bytes={len(data)}, sha256={digest}. Use context_query for targeted excerpts.]"
                     )
-                cache_key = (raw_digest, len(data))
+                ext = posixpath.splitext(cpath.lower())[1]
+                cache_key = (raw_digest, len(data), ext)
                 extracted = self._extract_cache.get(cache_key)
                 if extracted is None:
                     text, kind = extract_text_from_bytes(cpath, data)
-                    if len(self._extract_cache) >= 32:
-                        self._extract_cache.pop(next(iter(self._extract_cache)))
-                    self._extract_cache[cache_key] = (text, kind)
+                    if kind not in _NON_CACHEABLE_EXTRACT_KINDS:
+                        if len(self._extract_cache) >= 32:
+                            self._extract_cache.pop(next(iter(self._extract_cache)))
+                        self._extract_cache[cache_key] = (text, kind)
                 else:
                     text, kind = extracted
                 self.context.ingest_document(cpath, text, trust="untrusted_project_file")

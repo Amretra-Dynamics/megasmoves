@@ -121,6 +121,29 @@ def verify_cross_discipline_consistency(conflicts: Sequence[dict[str, Any]]) -> 
     )
 
 
+def _resolve_inventory_ref(doc_ref: str, inventory: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Resolve exact, relative-suffix, or unique basename document refs against inventory keys."""
+    if doc_ref in inventory:
+        return doc_ref, None
+    ref_norm = doc_ref.replace("\\", "/").lstrip("./")
+    ref_lower = ref_norm.lower()
+    if "/" in ref_norm:
+        matches = [
+            key for key in inventory
+            if (kn := key.replace("\\", "/").lower()) == ref_lower or kn.endswith("/" + ref_lower)
+        ]
+    else:
+        matches = [
+            key for key in inventory
+            if posixpath.basename(key.replace("\\", "/")).lower() == ref_lower
+        ]
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        return None, f"ambiguous doc {doc_ref!r} ({len(matches)} matches)"
+    return None, f"missing doc {doc_ref!r}"
+
+
 def verify_citation_register(
     rows: Sequence[dict[str, Any]],
     context_store: Any,
@@ -131,8 +154,8 @@ def verify_citation_register(
 ) -> VerificationCheck:
     """Audit a requirement/constraint citation register for revision hygiene and precision.
 
-    Detects citations to missing documents, superseded revisions, other-asset studies,
-    and missing clause tokens (when the cited document text is indexed).
+    Detects citations to missing or ambiguous documents, superseded revisions,
+    other-asset studies, and missing clause tokens (when the cited document text is indexed).
     """
     judged = list(rows)[:max_rows]
     if not judged:
@@ -152,17 +175,21 @@ def verify_citation_register(
     for idx, row in enumerate(judged, start=1):
         doc_ref = str(row.get("document", "")).strip()
         clause = str(row.get("clause", "")).strip()
-        if not doc_ref or doc_ref not in inventory:
+        if not doc_ref:
             wrong.append(f"row {idx}: missing doc {doc_ref!r}")
             continue
-        meta = inventory[doc_ref]
+        resolved, err = _resolve_inventory_ref(doc_ref, inventory)
+        if resolved is None:
+            wrong.append(f"row {idx}: {err}")
+            continue
+        meta = inventory[resolved]
         if getattr(meta, "doc_status", "unclassified") == "superseded":
             wrong.append(f"row {idx}: superseded doc {doc_ref!r}")
             continue
         if getattr(meta, "doc_status", "unclassified") == "other_asset":
             wrong.append(f"row {idx}: other-asset doc {doc_ref!r}")
             continue
-        doc_obj = documents.get(doc_ref)
+        doc_obj = documents.get(resolved)
         if doc_obj is None:
             unverified += 1
         elif clause and clause.lower() not in doc_obj.content.lower():
@@ -384,6 +411,7 @@ def recalculate_xlsx_bytes(raw: bytes, *, timeout_sec: int = 60, suffix: str = "
     """Recalculate workbook formulas via isolated headless LibreOffice profile.
 
     Never mutates inputs and isolates UserInstallation so concurrent runs do not contend.
+    Always outputs `.xlsx` bytes (VBA macros in `.xlsm` inputs are not preserved).
     """
     binary = find_libreoffice_binary()
     if not binary:
@@ -420,23 +448,44 @@ def recalculate_xlsx_bytes(raw: bytes, *, timeout_sec: int = 60, suffix: str = "
         return out_path.read_bytes(), "ok"
 
 
-def _summarize_xlsx_template_view(raw: bytes) -> dict[str, tuple[list[str], int]]:
+def _formula_text(value: Any) -> str | None:
+    if isinstance(value, str) and value.startswith("="):
+        return value
+    text = getattr(value, "text", None)
+    if isinstance(text, str) and text.startswith("="):
+        return text
+    return None
+
+
+def _summarize_xlsx_template_view(raw: bytes) -> dict[str, tuple[list[str], int, int, list[list[str]]]]:
+    """Return `{sheet_title: (headers, header_row_idx, nonblank_rows, top_rows)}` per sheet.
+
+    Scans up to 5 leading nonblank rows and selects the widest row (earliest on tie) as
+    the header row so title banners above table headers do not hide missing columns.
+    """
     import openpyxl
 
-    summary: dict[str, tuple[list[str], int]] = {}
+    summary: dict[str, tuple[list[str], int, int, list[list[str]]]] = {}
     with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True)) as wb:
         for sheet in wb.worksheets:
             sheet.reset_dimensions()
-            headers: list[str] = []
+            top_rows: list[list[str]] = []
             nonblank_rows = 0
             for row in sheet.iter_rows(values_only=True):
-                if any(cell is not None and str(cell).strip() != "" for cell in row):
+                labels = [_normalize_header_label(cell) for cell in row if cell is not None and str(cell).strip() != ""]
+                if labels:
                     nonblank_rows += 1
-                    if nonblank_rows == 1:
-                        headers = [_normalize_header_label(cell) for cell in row if cell is not None and str(cell).strip() != ""]
-                    if nonblank_rows >= 2:
+                    if len(top_rows) < 5:
+                        top_rows.append(labels)
+                    if nonblank_rows >= 6:
                         break
-            summary[sheet.title] = (headers, nonblank_rows)
+            if top_rows:
+                header_row_idx = max(range(len(top_rows)), key=lambda idx: (len(top_rows[idx]), -idx)) + 1
+                headers = top_rows[header_row_idx - 1]
+            else:
+                header_row_idx = 1
+                headers = []
+            summary[sheet.title] = (headers, header_row_idx, nonblank_rows, top_rows)
     return summary
 
 
@@ -446,7 +495,7 @@ def verify_xlsx_against_template(
     template_path: str,
     template_raw: bytes,
 ) -> list[VerificationCheck]:
-    """Compare delivered workbook sheets, row-1 headers, and populated rows against a template."""
+    """Compare delivered workbook sheets, header rows, and populated rows against a template."""
     try:
         tpl = _summarize_xlsx_template_view(template_raw)
         out = _summarize_xlsx_template_view(output_raw)
@@ -459,18 +508,22 @@ def verify_xlsx_against_template(
     missing_sheets: list[str] = []
     missing_headers: list[str] = []
     empty_sheets: list[str] = []
-    for t_name, (t_headers, t_rows) in tpl.items():
+    for t_name, (t_headers, t_hdr_idx, t_rows, _t_top) in tpl.items():
         match = out_by_norm.get(t_name.strip().lower())
         if match is None:
             missing_sheets.append(t_name)
             continue
-        _, (o_headers, o_rows) = match
-        o_set = set(o_headers)
+        _, (o_headers, o_hdr_idx, o_rows, o_top) = match
+        cand_headers = o_headers
+        if t_hdr_idx <= len(o_top) and len(set(t_headers) & set(o_top[t_hdr_idx - 1])) > len(set(t_headers) & set(o_headers)):
+            cand_headers = o_top[t_hdr_idx - 1]
+            o_hdr_idx = t_hdr_idx
+        o_set = set(cand_headers)
         for hdr in t_headers:
             if hdr not in o_set and len(missing_headers) < 10:
                 missing_headers.append(f"{t_name}!{hdr}")
-        if t_headers and o_rows <= 1:
-            tag = " (template has example rows)" if t_rows >= 2 else ""
+        if t_headers and o_rows <= o_hdr_idx:
+            tag = " (template has example rows)" if t_rows > t_hdr_idx else ""
             empty_sheets.append(f"{t_name}{tag}")
 
     checks: list[VerificationCheck] = []
@@ -492,7 +545,7 @@ def verify_xlsx_against_template(
     if not checks:
         checks.append(VerificationCheck(
             f"artifact:{output_path}:template", "artifact", "passed",
-            f"Matches template {template_path} ({len(tpl)} sheet(s) and row-1 headers present and populated)", True,
+            f"Matches template {template_path} ({len(tpl)} sheet(s) and headers present and populated)", True,
         ))
     return checks
 
@@ -523,7 +576,7 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
                         continue
                     populated = True
                     row_has_data = True
-                    if isinstance(cval, str) and cval.startswith("=") and vval is None:
+                    if _formula_text(cval) is not None and vval is None:
                         uncached_total += 1
                         if len(uncached) < 5:
                             uncached.append(f"{sheet.title}!{cell.coordinate}")
@@ -545,11 +598,16 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
             f"XLSX error(s): {errors or ['no populated cells']}", True,
         )
     if uncached_total:
+        empty_note = (
+            f"; also {len(header_only_sheets)} empty/header-only sheet(s): {', '.join(header_only_sheets[:8])}"
+            if count >= 2 and header_only_sheets
+            else ""
+        )
         return VerificationCheck(
             f"artifact:{path}:xlsx", "artifact", "failed",
             f"XLSX has {uncached_total} uncached formula value(s) (e.g. {', '.join(uncached)}): "
             "recalculate via LibreOffice (soffice --headless -env:UserInstallation=file:///tmp/lo_profile --convert-to xlsx --outdir <dir> <file>) "
-            "because graders read data_only=True",
+            f"because graders read data_only=True{empty_note}",
             True,
         )
     if count >= 2 and header_only_sheets:
@@ -584,6 +642,13 @@ def _is_zip_junk(filename: str) -> bool:
     )
 
 
+def _is_unsafe_zip_path(filename: str) -> bool:
+    norm = filename.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return True
+    return ".." in [part for part in norm.split("/") if part]
+
+
 def _verify_zip(path: str, raw: bytes, *, _depth: int = 0) -> VerificationCheck:
     """Check transport integrity, archive hygiene, and embedded deliverables."""
     check_id = f"artifact:{path}:zip"
@@ -594,8 +659,11 @@ def _verify_zip(path: str, raw: bytes, *, _depth: int = 0) -> VerificationCheck:
         files = [item for item in zf.infolist() if not item.is_dir()]
         if not any(item.file_size for item in files):
             return VerificationCheck(check_id, "artifact", "failed", "ZIP contains no nonempty files", True)
-        if len({item.filename for item in files}) != len(files):
+        if len({item.filename.replace("\\", "/") for item in files}) != len(files):
             failure_notes.append("ZIP contains duplicate file names")
+        unsafe_paths = [item.filename for item in files if _is_unsafe_zip_path(item.filename)]
+        if unsafe_paths:
+            failure_notes.append(f"ZIP contains unsafe path(s): {', '.join(unsafe_paths[:5])}")
         junk = [item.filename for item in files if _is_zip_junk(item.filename)]
         if junk:
             failure_notes.append(f"ZIP contains stray junk file(s): {', '.join(junk[:5])}")

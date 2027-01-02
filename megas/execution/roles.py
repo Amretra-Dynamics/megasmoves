@@ -76,7 +76,7 @@ ROLES: dict[str, RoleSpec] = {
             "and test `ifcopenshell.open()`, plus any workspace `oracle_client.py` if present; test DXF with `ezdxf.readfile()`). "
             "For formula-bearing XLSX workbooks, recalculate with LibreOffice using an isolated profile "
             "(`soffice --headless -env:UserInstallation=file:///tmp/lo_profile_$$ --convert-to xlsx --outdir <dir> <file>`) so "
-            "`openpyxl(..., data_only=True)` reads real cached numbers, match every sheet name and row-1 header of any workspace "
+            "`openpyxl(..., data_only=True)` reads real cached numbers, match every sheet name and header row of any workspace "
             "`*TEMPLATE*.xlsx` (pass `template_path` to `verify_artifact`), and populate EVERY required template sheet/item "
             "(never leave header-only stubs). When building `submission.zip`, exclude `.keep`, `.DS_Store`, `~$*`, `__pycache__/`, "
             "and the outer `submission.zip` itself, and verify every packaged DOCX/PDF/XLSX opens cleanly inside the ZIP. Record evidence refs with `context_record`, and run "
