@@ -92,3 +92,26 @@ async def test_provider_honors_retry_after_header_and_extended_gate(monkeypatch:
     reply = await prov.complete([{"role": "user", "content": "hi"}], [], reserve_sec=10.0)
     assert reply.text == "OK"
     assert sleeps == [45.0]
+
+
+@pytest.mark.asyncio
+async def test_provider_fails_fast_on_daily_quota_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    from megas.models.provider import ModelBadRequest
+
+    sleeps: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+
+    monkeypatch.setattr("megas.models.provider.asyncio.sleep", _fake_sleep)
+    req = httpx.Request("POST", "http://localhost:4000/v1/chat/completions")
+    err_daily = openai.RateLimitError(
+        "GenerateRequestsPerDayPerProjectPerModel-FreeTier exceeded",
+        response=httpx.Response(429, request=req),
+        body={},
+    )
+    client = SimpleNamespace(chat=SimpleNamespace(completions=_FlakyCompletions([err_daily])))
+    prov = ModelProvider(model_name="gemini-3-flash-preview", base_url="http://localhost:4000/v1", api_key="dummy", client=client)
+    with pytest.raises(ModelBadRequest, match="Daily quota exhausted"):
+        await prov.complete([{"role": "user", "content": "hi"}], [], reserve_sec=10.0)
+    assert sleeps == []

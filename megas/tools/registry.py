@@ -129,6 +129,12 @@ class ToolRegistry:
         self.numeric_requirements: dict[str, tuple[NumericBound, ...]] = {}
         # Per-mission, one version per path. Never retain the original bytes.
         self._artifact_results: dict[str, tuple[bytes, tuple[str, ...], tuple[NumericBound, ...], list[VerificationCheck]]] = {}
+        # Per-role deduplication for repeated read_file calls on unchanged bytes.
+        self._role_read_cache: dict[str, tuple[str, int, str]] = {}
+
+    def reset_role_read_cache(self) -> None:
+        """Reset per-role read deduplication so independent reviewers read afresh."""
+        self._role_read_cache.clear()
 
     def _container_path(self, path: str) -> str:
         return posixpath.normpath(posixpath.join(self.adapter.workdir, path))
@@ -289,8 +295,16 @@ class ToolRegistry:
             if name == "read_file":
                 cpath = self._container_path(str(args["path"]))
                 data = await self.adapter.read_file(cpath)
+                digest = hashlib.sha256(data).hexdigest()[:16]
+                prev = self._role_read_cache.get(cpath)
+                if prev is not None and prev[:2] == (digest, len(data)):
+                    return (
+                        f"[unchanged since earlier read in this role: path={cpath}, extracted={prev[2]}, "
+                        f"bytes={len(data)}, sha256={digest}. Use context_query for targeted excerpts.]"
+                    )
                 text, kind = extract_text_from_bytes(cpath, data)
                 self.context.ingest_document(cpath, text, trust="untrusted_project_file")
+                self._role_read_cache[cpath] = (digest, len(data), kind)
                 header = f"[extracted={kind}, bytes={len(data)}]\n"
                 return clip_text(header + frame_untrusted_evidence(cpath, text))
             if name == "write_file":

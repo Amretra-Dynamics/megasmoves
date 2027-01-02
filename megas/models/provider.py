@@ -467,6 +467,8 @@ class ModelProvider:
                     raise ModelBadRequest(msg[:400]) from exc
                 if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
                     raise ModelBadRequest(f"HTTP {exc.status_code}: {msg[:300]}") from exc
+                if exc.status_code == 429 and ("GenerateRequestsPerDay" in msg or "PerDay" in msg):
+                    raise ModelBadRequest(f"Daily quota exhausted (non-retryable): {msg[:240]}") from exc
                 if exc.status_code in (429, 503):
                     retry_after = _retry_after_seconds(exc)
                 category = "rate_limit" if exc.status_code == 429 else "server_error"

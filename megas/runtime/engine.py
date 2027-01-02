@@ -148,6 +148,7 @@ class MegasPhysicalRuntime:
         role_tools = self.tools.defs_for_role(read_only=read_only)
         offered = {tool["function"]["name"] for tool in role_tools}
         self.loop_detector.reset()
+        self.tools.reset_role_read_cache()
         turn_limit = self._turn_limit(role_id)
         ceiling = self.replies_used + turn_limit
 

@@ -272,19 +272,57 @@ def inspect_xlsx_b64(content_b64: str) -> dict[str, Any]:
 
 # ---- 12. CAD / BIM Metadata ----
 
-_IFC_ENTITY_RE = re.compile(r"^#\d+\s*=\s*([A-Z0-9_]+)\s*\(", re.M)
+_IFC_ENTITY_RE = re.compile(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(", re.M)
 _IFC_SCHEMA_RE = re.compile(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", re.I)
+_IFC_REF_RE = re.compile(r"#(\d+)")
 
 
 def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
     has_header = "ISO-10303-21;" in ifc_text and "HEADER;" in ifc_text and "DATA;" in ifc_text and "END-ISO-10303-21;" in ifc_text
     schema_m = _IFC_SCHEMA_RE.search(ifc_text)
-    entities = _IFC_ENTITY_RE.findall(ifc_text)
+    entities: list[str] = []
+    defined_ids: set[str] = set()
+    dup_ids: list[str] = []
+    syntax_errors: list[str] = []
+    data_start = ifc_text.find("DATA;")
+    data_end = ifc_text.find("ENDSEC;", data_start) if data_start >= 0 else -1
+    data_block = ifc_text[data_start:data_end] if data_start >= 0 and data_end > data_start else ""
+    for line_no, raw_line in enumerate(data_block.splitlines(), 1):
+        line = raw_line.strip()
+        if not line.startswith("#"):
+            continue
+        em = re.match(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(", line)
+        if not em:
+            if len(syntax_errors) < 5:
+                syntax_errors.append(f"DATA line {line_no}: malformed entity")
+            continue
+        eid, etype = em.group(1), em.group(2)
+        if eid in defined_ids:
+            dup_ids.append(eid)
+        defined_ids.add(eid)
+        entities.append(etype)
+        if '\\"' in line and len(syntax_errors) < 5:
+            syntax_errors.append(f"#{eid}: invalid STEP backslash-escaped quote")
+        if line.count("'") % 2 != 0 and len(syntax_errors) < 5:
+            syntax_errors.append(f"#{eid}: unbalanced single quote")
+        # Ignore parens inside single-quoted STEP strings when checking balance.
+        unquoted = re.sub(r"'(?:''|[^'])*'", "''", line)
+        if unquoted.count("(") != unquoted.count(")") and len(syntax_errors) < 5:
+            syntax_errors.append(f"#{eid}: unbalanced parentheses")
+    if dup_ids and len(syntax_errors) < 5:
+        syntax_errors.append(f"duplicate entity ID(s): #{', #'.join(dup_ids[:4])}")
+    if defined_ids:
+        unquoted_data = re.sub(r"'(?:''|[^'])*'", "''", data_block)
+        referenced_ids = set(_IFC_REF_RE.findall(unquoted_data))
+        dangling = sorted(referenced_ids - defined_ids, key=int)
+        if dangling and len(syntax_errors) < 5:
+            syntax_errors.append(f"dangling reference(s): #{', #'.join(dangling[:4])}")
     counts: dict[str, int] = {}
     for ent in entities:
         counts[ent] = counts.get(ent, 0) + 1
     guids = re.findall(r"'([0-9A-Za-z_$]{22})'", ifc_text)
     dup_guids = len(guids) - len(set(guids))
+    ok = has_header and bool(schema_m) and len(entities) > 0 and dup_guids == 0 and not syntax_errors
     return {
         "valid_step_envelope": has_header,
         "schema": schema_m.group(1) if schema_m else None,
@@ -292,7 +330,8 @@ def inspect_ifc_step(ifc_text: str) -> dict[str, Any]:
         "entity_types": dict(sorted(counts.items())),
         "guid_count": len(guids),
         "duplicate_guid_count": dup_guids,
-        "status": "passed" if has_header and schema_m and len(entities) > 0 and dup_guids == 0 else "failed",
+        "syntax_errors": syntax_errors,
+        "status": "passed" if ok else "failed",
     }
 
 

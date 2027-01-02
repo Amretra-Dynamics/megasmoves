@@ -243,4 +243,4 @@ def test_valid_zip_reports_structured_results():
         zf.writestr("notes.md", "Draft")
     checks = verify_artifact_bytes("package.zip", data.getvalue())
     assert all(c.status == "passed" for c in checks)
-    assert "2 JSON/CSV" in checks[-1].summary
+    assert "2 deliverables checked" in checks[-1].summary

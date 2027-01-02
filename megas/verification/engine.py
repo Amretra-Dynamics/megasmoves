@@ -230,6 +230,8 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
     import openpyxl
 
     errors: list[str] = []
+    uncached: list[str] = []
+    header_only_sheets: list[str] = []
     populated = False
     # Stream both XML views in lockstep. Looking up cached values by coordinate
     # would repeatedly scan data in read-only mode and expand sparse sheets.
@@ -239,11 +241,17 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
             values = cached[sheet.title]
             sheet.reset_dimensions()
             values.reset_dimensions()
+            nonblank_rows = 0
             for row, saved in zip(sheet.iter_rows(), values.iter_rows(), strict=True):
+                row_has_data = False
                 for cell, value in zip(row, saved, strict=True):
                     if cell.value is None:
                         continue
                     populated = True
+                    row_has_data = True
+                    if isinstance(cell.value, str) and cell.value.startswith("=") and value.value is None:
+                        if len(uncached) < 5:
+                            uncached.append(f"{sheet.title}!{cell.coordinate}")
                     for candidate in (cell, value):
                         text = candidate.value
                         if isinstance(text, str) and "#" in text and len(errors) < 5:
@@ -251,40 +259,84 @@ def _verify_xlsx(path: str, raw: bytes) -> VerificationCheck:
                             if token:
                                 errors.append(f"{sheet.title}!{cell.coordinate}:{token}")
                                 break
+                if row_has_data:
+                    nonblank_rows += 1
+            if nonblank_rows <= 1:
+                header_only_sheets.append(sheet.title)
         count = len(formulas.worksheets)
-    ok = populated and not errors
+    if not populated or errors:
+        return VerificationCheck(
+            f"artifact:{path}:xlsx", "artifact", "failed",
+            f"XLSX error(s): {errors or ['no populated cells']}", True,
+        )
+    if uncached:
+        return VerificationCheck(
+            f"artifact:{path}:xlsx", "artifact", "failed",
+            f"XLSX has uncached formula value(s) ({', '.join(uncached)}): recalculate via LibreOffice (--headless --convert-to xlsx) because graders read data_only=True",
+            True,
+        )
+    if count >= 2 and header_only_sheets:
+        return VerificationCheck(
+            f"artifact:{path}:xlsx", "artifact", "uncertain",
+            f"XLSX valid ({count} sheets) but {len(header_only_sheets)} sheet(s) are empty/header-only: {', '.join(header_only_sheets[:8])}",
+            True,
+        )
     return VerificationCheck(
-        f"artifact:{path}:xlsx", "artifact", "passed" if ok else "failed",
-        f"XLSX valid ({count} sheet(s))" if ok else f"XLSX error(s): {errors or ['no populated cells']}", True,
+        f"artifact:{path}:xlsx", "artifact", "passed",
+        f"XLSX valid ({count} sheet(s))", True,
     )
 
 
 def _verify_zip(path: str, raw: bytes) -> VerificationCheck:
-    """Check transport integrity and common machine-readable results without extraction."""
+    """Check transport integrity, archive hygiene, and embedded machine-readable deliverables."""
+    import posixpath
+
     check_id = f"artifact:{path}:zip"
+    outer_base = posixpath.basename(path).lower()
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         files = [item for item in zf.infolist() if not item.is_dir()]
         if not any(item.file_size for item in files):
             return VerificationCheck(check_id, "artifact", "failed", "ZIP contains no nonempty files", True)
         if len({item.filename for item in files}) != len(files):
             return VerificationCheck(check_id, "artifact", "failed", "ZIP contains duplicate file names", True)
+        junk = [
+            item.filename for item in files
+            if posixpath.basename(item.filename).lower() in (".keep", ".ds_store", "thumbs.db")
+            or item.filename.startswith("__MACOSX/")
+        ]
+        if junk:
+            return VerificationCheck(check_id, "artifact", "failed", f"ZIP contains stray junk file(s): {', '.join(junk[:5])}", True)
+        nested_self = [
+            item.filename for item in files
+            if item.filename.lower().endswith(".zip") and posixpath.basename(item.filename).lower() == outer_base
+        ]
+        if nested_self:
+            return VerificationCheck(check_id, "artifact", "failed", f"ZIP nests itself ({', '.join(nested_self[:3])}); exclude outer archive when zipping", True)
         if len(files) > 4096 or sum(item.file_size for item in files) > 64 * 1024**2:
             return VerificationCheck(check_id, "artifact", "uncertain", "ZIP exceeds in-memory verification budget", True)
-        # Inspect only flat result files here. Nested containers are never expanded.
         bad = zf.testzip()
         if bad is not None:
             return VerificationCheck(check_id, "artifact", "failed", f"ZIP corrupt entry: {bad}", True)
         inspected = 0
+        uncertain_notes: list[str] = []
         for item in files:
-            if not item.filename.lower().endswith((".json", ".csv")):
+            if not item.filename.lower().endswith((".json", ".csv", ".xlsx", ".ifc", ".dxf", ".py")):
                 continue
-            if item.file_size > 4 * 1024**2:
-                return VerificationCheck(check_id, "artifact", "uncertain", f"Large result needs separate review: {item.filename}", True)
+            if item.file_size > 8 * 1024**2:
+                uncertain_notes.append(f"Large result needs separate review: {item.filename}")
+                continue
             for check in verify_artifact_bytes(item.filename, zf.read(item)):
                 if check.status == "failed":
                     return VerificationCheck(check_id, "artifact", "failed", f"{item.filename}: {check.summary}", True)
+                if check.status == "uncertain":
+                    uncertain_notes.append(f"{item.filename}: {check.summary}")
             inspected += 1
-    return VerificationCheck(check_id, "artifact", "passed", f"ZIP integrity OK ({len(files)} files, {inspected} JSON/CSV checked)", True)
+    if uncertain_notes:
+        return VerificationCheck(
+            check_id, "artifact", "uncertain",
+            f"ZIP integrity OK ({len(files)} files, {inspected} checked); review: {'; '.join(uncertain_notes[:3])}", True,
+        )
+    return VerificationCheck(check_id, "artifact", "passed", f"ZIP integrity OK ({len(files)} files, {inspected} deliverables checked)", True)
 
 
 class NumericBound(NamedTuple):
@@ -406,7 +458,8 @@ def verify_artifact_bytes(
             checks.append(_verify_zip(path, raw))
         elif lower.endswith(".ifc"):
             res = inspect_ifc_step(raw.decode("utf-8", errors="replace"))
-            checks.append(VerificationCheck(f"artifact:{path}:ifc", "artifact", res["status"], f"IFC schema={res['schema']}, entities={res['entity_count']}, dup_guids={res['duplicate_guid_count']}", True))
+            err_note = f", errors={res['syntax_errors'][:4]}" if res.get("syntax_errors") else ""
+            checks.append(VerificationCheck(f"artifact:{path}:ifc", "artifact", res["status"], f"IFC schema={res['schema']}, entities={res['entity_count']}, dup_guids={res['duplicate_guid_count']}{err_note}", True))
         elif lower.endswith(".dxf"):
             res = inspect_dxf_text(raw.decode("utf-8", errors="replace"))
             checks.append(VerificationCheck(f"artifact:{path}:dxf", "artifact", res["status"], f"DXF version={res['version']}, layers={len(res['layers'])}, entities={res['total_entities']}", True))
