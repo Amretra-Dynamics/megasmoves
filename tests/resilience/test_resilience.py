@@ -65,3 +65,30 @@ def test_parse_invalid_tool_arguments_recovers_cleanly() -> None:
     res = parse_tool_arguments(call)
     assert isinstance(res, str) and "invalid JSON" in res
     assert call["arguments"] == "{}"
+
+
+@pytest.mark.asyncio
+async def test_provider_honors_retry_after_header_and_extended_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+
+    monkeypatch.setattr("megas.models.provider.asyncio.sleep", _fake_sleep)
+    req = httpx.Request("POST", "http://localhost:4000/v1/chat/completions")
+    err_429 = openai.RateLimitError(
+        "rate limited",
+        response=httpx.Response(429, headers={"Retry-After": "45"}, request=req),
+        body={},
+    )
+    ok_chunk = SimpleNamespace(
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, prompt_tokens_details=None),
+        choices=[SimpleNamespace(delta=SimpleNamespace(content="OK", reasoning_content=None, tool_calls=None, model_extra={}), finish_reason="stop")],
+    )
+    fake = _FlakyCompletions([err_429, _fake_stream([ok_chunk])])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=fake))
+    prov = ModelProvider(model_name="gemini-helium", base_url="http://localhost:4000/v1", api_key="dummy-local", client=client)
+    assert prov.retry_gate.max_retries == 8
+    reply = await prov.complete([{"role": "user", "content": "hi"}], [], reserve_sec=10.0)
+    assert reply.text == "OK"
+    assert sleeps == [45.0]

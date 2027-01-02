@@ -336,6 +336,21 @@ def parse_tool_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
         return f"error: invalid JSON tool arguments ({exc}); retry with a valid JSON object"
 
 
+def _retry_after_seconds(exc: openai.APIStatusError) -> float:
+    """Parse a numeric Retry-After header from 429/503 responses, clamped to 120s."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return 0.0
+    raw = str(headers.get("retry-after") or headers.get("Retry-After") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return min(120.0, max(0.0, float(raw)))
+    except ValueError:
+        return 0.0
+
+
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(len(json.dumps(m, default=str)) for m in messages) // 4
 
@@ -369,7 +384,7 @@ class ModelProvider:
         self.reasoning_effort = normalize_effort(self.model_name, req_effort)
         self.token_limit_param = "max_completion_tokens"
         self.send_stream_options = True
-        self.retry_gate = RetryGate(minimum=2.0, maximum=90.0, max_retries=5)
+        self.retry_gate = RetryGate(minimum=2.0, maximum=90.0, max_retries=8)
         self.accounting = TokenAccounting()
         self.client = client or openai.AsyncOpenAI(
             base_url=self.base_url,
@@ -426,6 +441,7 @@ class ModelProvider:
             # Charge each outbound attempt, including adaptation and backoff
             # retries. A False return means this is the last available attempt.
             may_retry = charge_request() if charge_request else True
+            retry_after = 0.0
             try:
                 reply = await self._stream_once(messages, tools, tool_choice=tool_choice, timeout=call_timeout)
                 if reply.finish is None:
@@ -451,6 +467,8 @@ class ModelProvider:
                     raise ModelBadRequest(msg[:400]) from exc
                 if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
                     raise ModelBadRequest(f"HTTP {exc.status_code}: {msg[:300]}") from exc
+                if exc.status_code in (429, 503):
+                    retry_after = _retry_after_seconds(exc)
                 category = "rate_limit" if exc.status_code == 429 else "server_error"
                 err_text = f"HTTP {exc.status_code}: {msg[:200]}"
             except (openai.APIConnectionError, openai.APITimeoutError) as exc:
@@ -464,7 +482,7 @@ class ModelProvider:
                 raise ModelOutOfTime("No bridge requests left in this step")
             if self.retry_gate.exhausted():
                 raise RuntimeError(f"Model retries exhausted ({category}): {err_text}")
-            delay = self.retry_gate.fail(category)
+            delay = max(self.retry_gate.fail(category), retry_after)
             left = time_left_fn() if time_left_fn else None
             if left is not None and left - delay < reserve_sec:
                 raise ModelOutOfTime(f"No time left for retry backoff ({delay:.0f}s): {err_text}")
